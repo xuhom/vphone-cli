@@ -4,13 +4,14 @@
 
 ## 各リリースの内容
 
-各[リリース](https://github.com/Lakr233/vphone-cli/releases)には最大 3 つのファイルがあります。
+各[リリース](https://github.com/Lakr233/vphone-cli/releases)には最大 4 つのファイルがあります。
 
 | ファイル | 内容 |
 | --- | --- |
 | `vphone-launchpad-<version>-notarized.zip` | Apple による署名と公証を受けた Launchpad です。ある場合はこちらをダウンロードしてください。 |
 | `vphone-launchpad-<version>.zip` | 公証されていない Launchpad です。初めて開くときに macOS にブロックされます。 |
 | `VPhone-<version>.zip` | `VPhone.bundle` です。Launchpad が自動でダウンロードしてインストールするため、このファイルは不要です。 |
+| `vphone-skills-<version>.zip` | `vphone-guest-control` エージェントスキルです。Claude Code や Codex などのコーディングエージェントが vphone を操作できるようにします。このファイルが追加される前のリリースにはありません。 |
 
 公証されていないバージョンを開くには、一度開いてから **システム設定 > プライバシーとセキュリティ** に移動し、**このまま開く** をクリックします。
 
@@ -18,7 +19,8 @@
 
 | シリーズ | 公証済み | 未公証 |
 | --- | --- | --- |
-| 2.17 | 2.17.0 | — |
+| 2.18 | 2.18.0 | — |
+| 2.17 | 2.17.0, 2.17.1, 2.17.2 | — |
 | 2.16 | — | 2.16.0, 2.16.1 |
 | 2.15 | 2.15.0 | 2.15.1, 2.15.2 |
 | 2.14 | 2.14.0 | 2.14.1, 2.14.2 |
@@ -45,6 +47,7 @@ Launchpad と同じシリーズの `VPhone.bundle` を使います。シリー�
 
 | Launchpad | VPhone.bundle |
 | --- | --- |
+| 2.18.x | 2.18.x |
 | 2.17.x | 2.17.x |
 | 2.16.x | 2.16.x |
 | 2.15.x | 2.15.x |

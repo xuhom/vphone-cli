@@ -40,7 +40,8 @@ the launchd hook, SystemHook, and camera hooks in `/usr/lib`, and the
 vphoned environment update replaces changed copies in a running guest. SystemHook
 loads `libvcamcaptured.dylib` into `/usr/libexec/cameracaptured` and
 `libcamfix.dylib` into apps that have AVFoundation loaded; neither camera hook
-needs ElleKit or a bootstrap. It loads `libhapticsfix.dylib` into SpringBoard,
+needs ElleKit or a bootstrap. Together they publish two cameras, Back and
+Front, each with its own frame file. It loads `libhapticsfix.dylib` into SpringBoard,
 where UIKit's feedback engine would otherwise die on the haptics hardware no
 VM has. Both spawn hooks insert `libbatteryhealthfix.dylib` into Settings beside
 SystemHook; it completes the internal battery's power source description with
@@ -60,7 +61,13 @@ final executable through `posix_spawnp`. Injected App and bootstrap processes
 carry the hook to their child executables through `posix_spawn`, `posix_spawnp`,
 and `execve`. SystemHook loads the selected bootstrap's
 `usr/lib/TweakLoader.dylib` in App and bootstrap processes when it exists;
-ElleKit owns tweak selection and loading. It logs PID and executable path to
+ElleKit owns tweak selection and loading. Before `dlopen`, SystemHook checks
+that a RootHide `TweakLoader.dylib` and its in-root dependencies carry either a
+real CMS signature or `CS_ADHOC` (`Shared/RootHideDylibSignature.c`),
+re-signing CMS-less `ldid` libraries atomically when writable and skipping the
+`dlopen` rather than letting TXM `selector 38` kill the host otherwise;
+`launchdhook` (PID 1) and `vphoned` repair RootHide dylibs proactively as root.
+It logs PID and executable path to
 `/var/mobile/Library/Caches/vphone-systemhook.log`, falling back to the app's
 own `Library/Caches` when sandboxed.
 `DISABLE_TWEAKS=1` and the safe-mode flags skip injection.

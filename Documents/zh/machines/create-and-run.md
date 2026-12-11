@@ -64,10 +64,13 @@ vphone-cli vm create myphone \
 
 ```sh
 vphone-cli vm launch myphone  # start the VM window and keep it running
+vphone-cli vm launch myphone --detach  # start it in its own session and return once vphoned answers
 vphone-cli vm stop myphone    # run from another terminal to stop it
 ```
 
 `vm launch` 启动客户机时不等待 vphoned；该守护进程会在启动过程中连接。虚拟机窗口和菜单提供主屏幕键和电源键、App 安装和文件浏览。`vm launch --headless` 启动时不显示虚拟机窗口和菜单栏。
+
+`vm launch --detach [--timeout <seconds>]` 会在独立的会话中启动虚拟机，因此关闭终端不会停止它，并会等待 vphoned。它会打印 `pid <n>` 和 `log <path>`，把虚拟机的输出追加到 `~/Library/Logs/vphone-launchpad/<name>.log`（非默认库使用 `<name>-<digest>.log`；该文件在每次启动时都会被截断，也就是 `vphone-launchpad-cli vm log <name>` 读取的文件），随后打印 `vphoned answered after <n>s` 并以 0 退出。如果虚拟机先退出，或日志显示内核 panic，或在 vphoned 响应之前超过 `--timeout`（默认 300），它会以 1 退出。panic 或超时会让虚拟机继续运行；请用 `vphone-cli vm stop <name>` 停止它。已在使用中的虚拟机会被拒绝并以 1 退出，而且 `--detach` 不能与 `--dfu` 一起使用。
 
 以下操作都会正常关闭客户机（vphoned `system.shutdown`）：
 
@@ -78,7 +81,7 @@ vphone-cli vm stop myphone    # run from another terminal to stop it
 
 客户机停止后虚拟机即结束；如果 15 秒后仍未停止，也会结束。vphoned 无法代为响应的客户机（例如处于 DFU 或仍在启动中）会像拔掉电源一样立即关闭。再按一次 Control-C 会直接关闭，不再等待。
 
-`vm stop` 只向虚拟机自己的进程发送信号，即 `vphone-vm` 和 Virtualization 的虚拟机服务。其他打开了磁盘的程序（例如正在计算磁盘大小的 Launchpad、聚焦或备份工具）会被列出名称，但不会被终止。
+`vm stop` 只向虚拟机自己的进程发送信号，即 `vphone-vm` 和 Virtualization 的虚拟机服务。其他打开了磁盘的程序（例如正在计算磁盘大小的 Launchpad、聚焦或备份工具）会被列出名称，但不会被终止。无论虚拟机是因 SIGINT 退出还是被强制终止，`vm stop` 随后都会等待约 3 秒（另加每次查找所用的时间），让它的进程退出，并释放该虚拟机的磁盘、SEP 存储和 nvram 文件以及控制套接字。如果仍有这样的进程未退出，或控制套接字仍在使用中，`vm stop` 会在标准错误中列出它并以 1 退出；否则输出 `stopped` 并以 0 退出。
 
 ## 控制套接字
 
@@ -90,7 +93,24 @@ vphone-cli vm stop myphone    # run from another terminal to stop it
 printf '%s\n' '{"t":"rpc","method":"device.info","params":{}}' | nc -U ~/.vphone/machines/myphone/vphone.sock
 ```
 
-例如，`input.key` 配合 `{"name":"cmd+v"}` 可以粘贴，`input.type` 可以输入文本。这个流程不会安装 SSH 或 VNC 端点。需要 HTTP 和 WebSocket 访问时，请参阅[自动化 API](automation-api.md)。
+例如，`input.key` 配合 `{"name":"cmd+v"}` 可以粘贴，`input.type` 可以输入文本。这个流程不会安装 SSH 或 VNC 端点。需要 HTTP 和 WebSocket 访问时，请参阅[自动化 API](automation-api.md)。要存储客户机的内存，请发送 `memory.dump`，参阅[内存转储](memory-dumps.md)。
+
+## 暂停与继续
+
+暂停会让客户机停在当前状态：它的 App、时钟和网络连接都会等到你让它继续运行，在此期间 Mac 的处理器不被占用。客户机会保留内存，但仅限于虚拟机运行期间；暂停状态不会被存储。
+
+- 在虚拟机窗口中选择 **Device > Pause Guest**，选择 **Device > Resume Guest** 可继续运行。
+- 在终端中：`vphone-cli vm pause myphone` 和 `vphone-cli vm resume myphone`。
+- 通过[控制套接字](#控制套接字)：`{"t":"pause"}` 和 `{"t":"resume"}`。
+
+客户机暂停期间：
+
+- 显示画面变暗，窗口副标题显示“已暂停”。轻点、按键和指针都不会传给客户机，因此继续运行时不会有迟到的输入。
+- 需要 vphoned 的请求（例如 `rpc`、`screenshot` 或 `push`）会失败，并说明客户机已暂停。
+- 暂停时已在进行的请求（例如文件 `push`）会等待客户机。如果暂停超过两分钟，它会失败；请在恢复后重新发送。
+- 仍然可以存储[内存转储](memory-dumps.md)。客户机保持暂停，转储记录的是它暂停时的状态。
+
+客户机继续运行时，它的时钟会重新设为 Mac 的时间。用上述任一方式停止已暂停的虚拟机时，会先让客户机继续运行，因此它仍会正常关闭。暂停时间过长可能超过客户机所连接服务器的超时时间，就像 iPhone 长时间休眠一样。
 
 ## 手动运行各个阶段
 

@@ -49,9 +49,39 @@ import VPhoneCoreKit
 ///                                                 directory. The file replaces `local` only once complete
 ///   {"t":"network"}                             → the NIC's state, in `"result"`
 ///   {"t":"network","link":"down"}               → unplug (`up` replugs); not saved
+///   {"t":"balloon"}                             → VirtIO memory balloon telemetry in `"result"`
+///   {"t":"balloon","target_mb":4096}            → set target guest RAM in MiB (pauses auto unless `"auto":true`)
+///   {"t":"balloon","min_mb":4096,"auto":true}   → set elastic floor in MiB and enable closed-loop watermark control
+///   {"t":"pause"}                               → stops the guest where it is (see `VPhoneVirtualMachine.pause()`);
+///                                                 requests that need the guest fail until `{"t":"resume"}`.
+///                                                 Both do nothing when the guest is already so, and send no
+///                                                 screen image. `"result"` has `paused`, and `paused_seconds`
+///                                                 while paused
+///   {"t":"memory.dump","path":"/abs/new/folder"}
+///                                               → saves the guest's memory cores (see `VPhoneMemoryDump`)
+///                                                 into a new folder; the guest pauses while they are
+///                                                 taken. `"result"` lists each core's `file`, `bytes` and
+///                                                 `stored_bytes`, with `capture_seconds` and `write_seconds`
+///   {"t":"memory.dump","path":"/abs/new/folder","physical":true}
+///                                               → saves the guest's RAM by guest physical address as
+///                                                 `physical.elf` (see `VPhonePhysicalMemoryDump`)
+///   {"t":"process.dump","pid":123,"path":"/abs/new/folder","name":"SpringBoard"}
+///                                               → saves one guest process's resident memory as a Mach-O
+///                                                 core, read from the host through the guest kernel's page
+///                                                 tables (see `VPhoneProcessMemoryDump`). `name`, optional,
+///                                                 must match the process's `p_comm`. `"result"` has `file`,
+///                                                 `name`, `segments`, `bytes`, `paused_seconds` and
+///                                                 `threads` (the LC_THREADs in the core), with
+///                                                 `threads_error` when none could be read, and
+///                                                 `live_threads` (threads with the registers of the vCPU
+///                                                 running them), with `live_registers_error` when the
+///                                                 kernel debug stub could not be read
+///                                               → with `physical`, and for `process.dump`, `"result"` also has
+///                                                 `resume_error` when the dump was saved but the guest
+///                                                 could not be resumed
 ///
-/// All commands except "screenshot", "rpc", "push", "pull" and "network" wait
-/// briefly then capture a compact screen image returned as
+/// All commands except "screenshot", "rpc", "push", "pull", "network", "balloon",
+/// "memory.dump" and "process.dump" wait briefly then capture a compact screen image returned as
 /// `"image":"<base64>"` in the response.
 /// Pass `"screen":false` to skip the capture; "rpc" captures only when sent
 /// `"screen":true`.
@@ -101,13 +131,14 @@ class VPhoneHostAutomationServer {
     }
 
     /// `captureView` is nil for a headless launch.
+    @discardableResult
     func start(
         captureView: VPhoneVirtualMachineView?,
         screenRecorder: VPhoneScreenRecorder,
         control: VPhoneGuestControl,
         screenWidth: Int,
         screenHeight: Int,
-    ) {
+    ) -> Bool {
         self.captureView = captureView
         self.screenRecorder = screenRecorder
         self.control = control
@@ -119,7 +150,7 @@ class VPhoneHostAutomationServer {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             print("[hostctl] failed to create socket: \(String(cString: strerror(errno)))")
-            return
+            return false
         }
 
         // A machine deep in the library (a template being built) has a path
@@ -146,18 +177,18 @@ class VPhoneHostAutomationServer {
         guard let bindResult else {
             print("[hostctl] socket path too long")
             close(fd)
-            return
+            return false
         }
         guard bindResult == 0 else {
             print("[hostctl] bind failed: \(String(cString: strerror(errno)))")
             close(fd)
-            return
+            return false
         }
 
         guard listen(fd, SOMAXCONN) == 0 else {
             print("[hostctl] listen failed: \(String(cString: strerror(errno)))")
             close(fd)
-            return
+            return false
         }
 
         listenFD = fd
@@ -167,6 +198,7 @@ class VPhoneHostAutomationServer {
         acceptQueue.async { [weak self] in
             Self.acceptLoop(listenFD: capturedFD, controller: self)
         }
+        return true
     }
 
     func stop() {
@@ -193,6 +225,12 @@ class VPhoneHostAutomationServer {
         let wantScreen = json["screen"] as? Bool ?? true
         // Delay before screenshot (ms) — lets animations settle
         let screenDelay = json["delay"] as? Int ?? 500
+
+        // A paused guest gets the input together at the resume, where a swipe
+        // arrives as a tap. Requests through vphoned are refused by `control`.
+        if ["tap", "swipe", "key", "hostkey"].contains(type), virtualMachine?.isPaused == true {
+            return Self.reply(ok: false, error: VPhoneGuestControl.ControlError.guestPaused.description)
+        }
 
         do {
             switch type {
@@ -331,6 +369,116 @@ class VPhoneHostAutomationServer {
                     try virtualMachine.setNetworkLink(up: link == "up")
                 }
                 return Self.reply(ok: true, result: virtualMachine.networkStatus)
+
+            case "balloon":
+                guard let virtualMachine else {
+                    return Self.reply(ok: false, error: "the VM is not running")
+                }
+                let targetMB = (json["target_mb"] as? NSNumber)?.intValue
+                let minMB = (json["min_mb"] as? NSNumber)?.intValue
+                let clearMin = (json["clear_min"] as? Bool) ?? false
+                let auto = json["auto"] as? Bool
+                let reclaimNow = (json["reclaim_now"] as? Bool) ?? false
+                if targetMB != nil || minMB != nil || clearMin || auto != nil || reclaimNow {
+                    let updated = try await virtualMachine.applyBalloonControl(
+                        targetMB: targetMB,
+                        minMB: minMB,
+                        clearMin: clearMin,
+                        auto: auto,
+                        reclaimNow: reclaimNow,
+                    )
+                    return Self.reply(ok: true, result: updated)
+                }
+                return Self.reply(ok: true, result: virtualMachine.balloonStatus)
+
+            case "pause", "resume":
+                guard let virtualMachine else {
+                    return Self.reply(ok: false, error: "the VM is not running")
+                }
+                if type == "pause" {
+                    try await virtualMachine.pause()
+                } else {
+                    try await virtualMachine.resume()
+                }
+                return Self.reply(ok: true, result: virtualMachine.pauseStatus)
+
+            case "memory.dump":
+                guard let virtualMachine else {
+                    return Self.reply(ok: false, error: "the VM is not running")
+                }
+                guard let path = json["path"] as? String, path.hasPrefix("/") else {
+                    return Self.reply(
+                        ok: false,
+                        error: "memory.dump requires path (an absolute host path for a new folder)",
+                    )
+                }
+                let machine = URL(fileURLWithPath: socketPath).deletingLastPathComponent().lastPathComponent
+                if json["physical"] as? Bool == true {
+                    let dump = try await VPhonePhysicalMemoryDump.save(
+                        from: virtualMachine,
+                        machineName: machine,
+                        to: URL(fileURLWithPath: path).standardizedFileURL,
+                    )
+                    return Self.reply(ok: true, path: dump.folder.path, result: [
+                        "file": dump.file.path,
+                        "bytes": dump.bytes,
+                        "stored_bytes": dump.storedBytes,
+                        "paused_seconds": VPhoneMemoryDump.tenths(dump.pausedSeconds),
+                    ].merging(dump.resumeFailure.map { ["resume_error": $0] } ?? [:]) { $1 })
+                }
+                let dump = try await VPhoneMemoryDump.save(
+                    from: virtualMachine,
+                    machineName: machine,
+                    to: URL(fileURLWithPath: path).standardizedFileURL,
+                )
+                return Self.reply(ok: true, path: dump.folder.path, result: [
+                    "cores": dump.cores.map { core in
+                        [
+                            "name": core.name,
+                            "file": core.file.path,
+                            "bytes": core.bytes,
+                            "stored_bytes": core.storedBytes,
+                        ] as [String: Any]
+                    },
+                    "capture_seconds": VPhoneMemoryDump.tenths(dump.captureSeconds),
+                    "write_seconds": VPhoneMemoryDump.tenths(dump.writeSeconds),
+                ])
+
+            case "process.dump":
+                guard let virtualMachine else {
+                    return Self.reply(ok: false, error: "the VM is not running")
+                }
+                guard let pid = (json["pid"] as? NSNumber)?.int32Value, pid > 0,
+                      let path = json["path"] as? String, path.hasPrefix("/")
+                else {
+                    return Self.reply(
+                        ok: false,
+                        error: "process.dump requires pid (above 0) and path (an absolute host path for a new folder)",
+                    )
+                }
+                let machine = URL(fileURLWithPath: socketPath).deletingLastPathComponent().lastPathComponent
+                let dump = try await VPhoneProcessMemoryDump.save(
+                    from: virtualMachine,
+                    machineName: machine,
+                    pid: pid,
+                    expectedName: json["name"] as? String,
+                    to: URL(fileURLWithPath: path).standardizedFileURL,
+                )
+                return Self.reply(ok: true, path: dump.folder.path, result: [
+                    "file": dump.file.path,
+                    "pid": Int(dump.pid),
+                    "name": dump.name,
+                    "segments": dump.segments,
+                    "bytes": dump.bytes,
+                    "unreadable_bytes": dump.unreadableBytes,
+                    "paused_seconds": VPhoneMemoryDump.tenths(dump.pausedSeconds),
+                    "kernel_uuid": dump.kernelUUID,
+                    "symbol_map": dump.symbolMap,
+                    "threads": dump.threads,
+                    "live_threads": dump.liveThreads,
+                ].merging(dump.resumeFailure.map { ["resume_error": $0] } ?? [:]) { $1 }
+                    .merging(dump.threadsError.map { ["threads_error": $0] } ?? [:]) { $1 }
+                    .merging(dump.liveError.map { ["live_registers_error": $0] } ?? [:]) { $1 })
 
             default:
                 return Self.reply(ok: false, error: "unknown command: \(type)")

@@ -2,6 +2,60 @@
 
 The [optional guest SOCKS5 add-on](../Addons/SOCKS5/README.md) applies its UDP association fix to the HEV source at build time. It runs on the existing guest firmware.
 
+> **Elastic VirtIO memory balloon (`kernel-cfw-virtio_balloon`, 2026-12-10, issue #1005).**
+> `standard` and `experimental` now select `kernel-cfw-virtio_balloon` (blocked
+> in `tvos`, `tvos-4k`, `homeview`, `homepod-mini` and `visionos`), fixing both
+> 16 KiB `arm64e` page-ratio divisions in `com.apple.driver.AppleVirtIO`
+> (`AppleVirtIOBalloonMemory::initWithCount` and `removePages`: `0x4000 / PAGE_SIZE`
+> → `4`) and adding non-zeroing single-page balloon buffer allocation via unused
+> `IOOptionBits` bit 31 (`0x80000000`) + conditional `Z_ZERO` clear
+> (`bic w3, wFlags, wOptions, lsr #29`) at `IOBufferMemoryDescriptor::initWithPhysicalMask`'s
+> `IOMallocAligned_internal` call site. On the host, `vphone-vm` attaches
+> `VPhoneVirtioMemoryBalloonDevice` (`VZCustomVirtioDeviceConfiguration`,
+> `deviceID = 5`, gated on `PatchReceipt.plist` listing
+> `kernel-cfw-virtio_balloon`), triggers early-boot inflation on `DRIVER_OK`
+> before `launchd` faults `dyld_shared_cache`, issues single-page
+> `madvise(pagePtr, 16384, MADV_FREE)` per inflated 16 KiB page to clear Stage-2
+> `PP_ATTR_MODIFIED` by `ppnum`, and runs a closed-loop watermark controller
+> over `DispatchSourceMemoryPressure` + `vphoned` `memory.pressure` (`vm config
+> --memory-min`, `vphone.sock` `{"t":"balloon"}`). Verified across 26.1, 26.4
+> release, 26.4 research and 27.2 mix kernelcaches, and live on an 8192 MiB
+> iPadOS 27.0.1 (`24A446`) guest with `--memory-min 4096`: cold-boot
+> `VirtualMachine.xpc` `ri_phys_footprint` dropped from `8276.01 MiB` to
+> `4430.25 MiB` (`-3845.76 MiB`), a 2560 MiB dirty guest burst automatically
+> expanded the target to `4608 MiB` with zero Jetsam kills, and post-burst
+> settle automatically stepped back to `4096 MiB` (`vm.free_shared` advancing
+> 1:1, zero `kIOReturnUnderflow`). See
+> [VirtIO memory balloon](Host/virtio_memory_balloon.md).
+
+> **PV video decoder flow in `standard` (2026-11-28).**
+> `system-videocodecd-cfw-pv_decoder_flow` installs a `videocodecd`-only library
+> and UUID-bound metadata discovered from the final guest cache. It separates
+> buffer allocation from blocked frame output, guards decoder lifetime and
+> excludes output callbacks from the existing reply budget. `standard` and
+> `experimental` enable it; other presets leave it off. Selection has no release
+> or device-family whitelist: installation
+> checks the actual arm64e iOS/iPadOS ABI, runtime exports and private code
+> contracts. The library targets iOS 16; other binary platforms and plain
+> arm64 are skipped with an explicit not-applicable receipt. Unknown private
+> layouts also skip. Any other discovery error leaves the repair off and
+> pending with a warning; discovery never fails an install. Offline discovery
+> passes on iOS 26.6.1, 26.6.2, 27.0, 27.1 and 27.2; guest playback is
+> measured on 27.0/27.1 by the author. Maintainer sweep (2026-12-09, iPhone17,3
+> `standard`, fresh machines): 18.6.2 on cloudOS 26.1 skips as an unsupported
+> layout and installs normally; 26.0 (cloudOS 26.1), 26.6.2 (26.4 beta), 27.0.1
+> and 27.2 (27.2) install the pair and `videocodecd` loads it. A 1080p30 HEVC
+> and H.264 clip plays in Safari on all five (two screenshots 5 s apart show
+> moving frames; 900 frames at the end wherever the counter was read). The
+> stalled-callback case itself was not reproduced there.
+> The repair does not edit VideoToolbox's on-disk instructions. Removing both
+> added files restores native behavior on the next daemon launch. Installation
+> and removal use the private disk-clone transaction. Without a clone, a first
+> installation leaves this repair pending; an existing pair cannot be changed.
+> Root cause, native-host
+> controls, guest on/off/on results and limits are in
+> [the video decoder research note](Guest/hevc_paravirtual_decoder_stall.md).
+
 > **`standard` on a cloudOS 27.2 kernel (2026-11-16).** The 27.2 kernelcache
 > recipe (`27.2_24B119`: cloudOS 27.2's 24B112 kernel with the vphone600 26.4
 > donor kexts) was usable only under `minimal`, which runs no kernel patcher.
@@ -16,16 +70,20 @@ The [optional guest SOCKS5 add-on](../Addons/SOCKS5/README.md) applies its UDP a
 > behave the way a 27 kernel already does. The second group is now
 > `applyIOS27LegacyKernel` (base 27 *and* cloudOS 26.4), mirroring the restore
 > seal's existing condition. Each patch was classified by running it against
-> both kernels: `ioucFailedSandbox`, `cssc`, `execSecurityPolicyKill` and
-> `fpfsScopedVnodeOpen` resolve on both and stay on `applyIOS27`;
-> `diskImages2ClientAbi`, `sharedRegionSize`, `arm64eX1Admission`,
+> both kernels: `ioucFailedSandbox`, `cssc`, `arm64eX1Admission`,
+> `execSecurityPolicyKill` and `fpfsScopedVnodeOpen` resolve on both and stay on
+> `applyIOS27`; `diskImages2ClientAbi`, `sharedRegionSize`,
 > `containerManagerUpcall`, both `iomfbSwapEnd` gates and sandbox `ops[124]`
-> resolve only on 26.4 and are now skipped on a 27 kernel. The classification is
-> corroborated by what the reveals find: the 27.2 kernel grades CPU subtype 12
-> in `ml_grade_binary` itself (`cmp w1,#0xc` → grade 0xd beside the stock
-> `cmp w1,#2`), and has no container-manager upcall to force, iOS 27 having
-> deleted it. Requiring ARM64E_X1 there failed a run over a kernel that was
-> never wrong; conversely DiskImages2 applied its notification-port widen while
+> resolve only on 26.4 and are now skipped on a 27 kernel. The 27.2
+> `vresearch101` kernel already carries subtype-12 support in `exec_mach_imgact`
+> and `vm_shared_region`, and carries a `cmp w1,#0xc` → grade `0xd` arm in
+> `ml_grade_binary`, but dispatches to that arm only when
+> `cpu_datap->cpu_subtype == 0xc` while booting with `cpu_subtype == 2`
+> (rejecting an `arm64e.x1` `/sbin/launchd` with `EBADARCH`, `errno 86`,
+> `#1023`); on a 27 kernel `kernel-boot-arm64e_x1` routes `ml_grade_binary`'s
+> `cpu_subtype == 2` branch to the subtype-12 grader instead of opening the
+> three 26.4 caves. Meanwhile the 27.2 kernel has no container-manager upcall
+> to force, iOS 27 having deleted it, and DiskImages2 previously applied its notification-port widen while
 > its two ABI gates matched nothing, growing an array whose bound checks stayed
 > stock — an all-or-nothing claim that held within one gate group but not across
 > the pair.
@@ -931,6 +989,73 @@ The [optional guest SOCKS5 add-on](../Addons/SOCKS5/README.md) applies its UDP a
 > about 20 GB to 10 MB. A log written by 2.15.0 or earlier is converted once
 > by the hidden `cfw patch-dsc-undo-words` verb before the cache patches run.
 > See [Undo words](Guest/iphone_duo_bringup.md#undo-words-instead-of-page-runs-issue-789-2026-11-03).
+
+> **ARM64E_X1 plan cache and batched page runs (2026-11-23):** the two X1
+> cache patches write the same bytes; how long they take changed. Measured on
+> the pristine iPhone19,4 27.2 (24B91020) SystemOS cache on an M5 Pro under a
+> load average of 20 to 60, so single runs vary by tens of percent. Before:
+> bootstrap 1.8 s, whole cache 78 to 101 s, of which planning 36 to 42 s
+> (parallel), the write loop 34 s and re-attestation 25 s (both one thread).
+> Sampling the write loop put 50% of the main thread in `read()` of each
+> page's originals (cold 16 KiB reads) and 39% in an `open()` and `close()`
+> per page run, twice for each of 219,876 runs. Re-attestation spent its time
+> on a seek, read, read and write per page and on 219,876 log lines. Now
+> `DyldSharedCacheChunkSet.Batch` keeps one descriptor per chunk and reads
+> ahead 4 MiB blocks keyed by file offset, the words are patched in place
+> rather than through a `Data` each, and `DyldSharedCacheCodeSignature`
+> reads each chunk's slot table once, reads pages 4 MiB at a time, hashes
+> chunks in parallel and writes each changed run of slots back once; the
+> whole-cache pass logs only the summary (`logsEachSlot: false`). Write and
+> re-attest together take 4.6 s. The plan is then stored in
+> `~/.vphone/x1-plans/<key>.plan` (`DyldSharedCacheArm64eX1PlanCache`), keyed
+> by SHA-256 of the format version, the patch identifier, the LC_UUID of the
+> image holding the planner and of VPhonePatchKit, and each mapped chunk's
+> name, size and code directory (its whole contents if it had none; the
+> unmapped `.atlas` is left out). Every cache patch re-attests what it
+> writes, so any changed page changes the key, and any rebuild of the planner
+> plans again. A later run on the same cache with the same build reads the
+> plan instead: bootstrap 0.2 s, whole cache 4.4 s. The whole-cache plan is
+> 35 MB and the bootstrap plan 0.4 MB (LZFSE over address deltas and words).
+> A stored plan must name only words with a lowered top byte; otherwise the
+> run rolls back from its undo record and names the file to remove. As root
+> (Launchpad's `cfw install`) a plan is read only when it belongs to root or
+> the invoking user, and the folder is created only below an existing data
+> root without following a link, then handed to the user. Both verbs take
+> `--plan-cache <dir>` and `--no-plan-cache`. **Verified byte-identical:**
+> all 84 files of the cache folder (82 chunks, the undo log and its words)
+> after both verbs, against HEAD 6349636f, for the batched build without a
+> plan cache and for the cold and warm plan-cache runs. **Validated on a
+> guest:** test VM `x1test-duo` (iPhone19,4 27.2 24B91020, cloudOS 26.4
+> 23E5207q, `--no-template`) created through Launchpad, whose `cfw install`
+> runs as root: every create step passed (installCFW 305 s), both passes wrote
+> the same rewrite counts, and root created `~/.vphone/x1-plans` (0777) and
+> both plans owned by the invoking user. The guest reached the home screen
+> with widgets drawn, Settings opened, and launchd settled at 32 CPU-seconds
+> (17 s at 41 s of uptime, 32.0 s at 200 s, 32.1 s at 230 s). No panic; the
+> one crash report, ReportSystemMemory, is an EXC_BREAKPOINT "BUG IN
+> LIBDISPATCH: mach semaphore API failure", not an X1 SIGILL. **Not
+> exercised:** reusing a stored plan as root.
+
+> **Native-X1 hosts skip userspace ARM64E_X1 lowering (2026-12-09, issues #751, #1023):**
+> on an Apple M6 host (`hw.optional.arm.FEAT_PAuth_LR = 1` and
+> `hw.optional.arm.FEAT_CPA = 1`, matching `vp_probe_native_x1` in
+> `VPhoneX1Exception.c`), PID 1 installs no runtime X1 exception handler and
+> standalone `arm64e.x1` executables such as `/usr/libexec/tzinit` execute
+> `PACIBSPPC` natively (signing frames with SP+PC). Lowering `libunwind.dylib`
+> in the shared cache (`autib171615` → SP-only `autib1716`) or lowering
+> `libc++abi.dylib` against unlowered `libunwind` therefore mixes SP-only and
+> SP+PC frames in the same process and panics first boot in `tzinit` with
+> `EXC_ARM_PAC_FAIL` (namespace 28 subcode `0x105`). `VPhoneCustomFirmwareInstaller`
+> now gates all 55 userspace `ARM64E_X1` static lowering declarations
+> (`FirmwareGuestSystemPatchSet.arm64eX1UserspaceLoweringPatches`) off when
+> `CustomFirmwareArm64eX1.hostSupportsNativeExecution()` is true — leaving
+> `kernel-boot-arm64e_x1` enabled so the guest kernel admits both subtype 12
+> and legacy subtype 2 — records them in `PatchReceipt.plist` `NotApplicable`
+> so `fw patches` and template adoption report no drift, and reverts them from
+> `.bak` / the DSC undo log if `cfw update-environment` runs on a disk migrated
+> from a non-native host. Function-boundary scanners in the `lsd`, `xpc`,
+> `lockdown_mode` and `iomfb` DSC patchers also stop on `retabsppc`/`retaasppc`
+> and register returns when running over an unlowered X1 cache.
 
 > **Foldable VM sub-type (2026-10-23):** `preboot-cfw-devicetree_foldable_vm_subtype`
 > (guest system set, Preboot device-tree repair, on in `standard`, blocked in
@@ -2182,6 +2307,7 @@ See "SPTM's secondary CPU tunable stops a multi-vCPU cloudOS 18 guest" below.
 | JB-35 | C     | `patchAksUnlockBagCount5` (records `kernel-cfw-aks_unlock_bag.redirect` / `.cave`) | AppleSEPKeyStore keybag-unlock external-method handler (the one whose `IOExternalMethodArguments` count check is `cmp w8,#3 ; b.eq ; cmp w8,#4 ; b.ne BadArg`) | **Escrow-bag unlock / encrypted backups for an iOS 26.6-or-newer userland on the 26.4 kernel (`iOSBase: .atLeast(26, 6)`; pipeline `applyAksUnlockBag5`, not `applyIOS27`).** From iOS 26.6 on, the userland keybag unlock sends `inputScalarCount == 5` (scalars[3]=flags&1, scalars[4]=flags); the 26.4 AppleSEPKeyStore handler accepts only 3 or 4 and rejects 5 with `kIOReturnBadArgument`, so every escrow-bag unlock fails and `backup2 encryption` returns EscrowFailure. The count-4 path reads only scalars[3] (the same flag bit), so a count-5 call is handled correctly by it unchanged. Redirect the `cmp w8,#4` into a 6-word cave that accepts 4 or 5 (both → the original count-4 path) else takes the handler's own BadArgument branch. Anchor (structural): the 13-word count-dispatch block matched by its fixed words with the four branch words masked (opcode+condition kept, imm19/imm26 wildcarded); BadArgument/count-4 targets decoded from the anchor's own branches, no absolute offset. The `cset w25,ne` word is part of the fixed match and is what makes the block unique among the five keystore handlers that share this 3/4-count preamble — see caveat (2). **Self-guarding:** the anchor requires `cmp w8,#4 ; b.ne` (the 3/4-only reject shape), so on a kernel that already accepts 5 (Apple-native 26.6+, or this patch's own output) it finds no match and no-ops — hence no cloudOS bound is needed. Replacement bytes from the keystone-verified `ARM64Encoder.encodeCmpWImmediate`/`encodeBCond`/`encodeB`. Kernelcache is SPTM-content-measured, so apply at create time (not hot-swappable). **Version floor empirically pinned (2026-10-26)** by scanning native iPhone17,3 kernelcaches: the keybag handler is `cmp#3;b.eq ; cmp#4;b.ne` (3/4 only) on 18.6.2 / 26.1 / 26.4 / **26.5 (23F77)**, and becomes `cmp#3;b.eq ; cmp#4;b.eq ; cmp#5;b.ne` (accepts 5) on **26.6 (23G71)** / 26.6.1 / 27.0.1 — Apple's own 26.6+ handler is byte-identical to the shape this patch synthesizes. **Review caveats (not yet on-device validated):** (1) the dispatch-table index of the patched handler is 13, not the "selector 12" the introducing commit's comment states — cosmetic (the block, not the label, is patched), but the comment should be corrected; (2) uniqueness rests on the arbitrary `cset w25` register allocation, so a kernel rebuild that reallocates it would drop the match (fail-closed) — the robust key would be the IOExternalMethod dispatch-table entry for the real keybag-unlock selector, needing on-device confirmation of that selector number before retargeting. See `KernelCustomFirmwarePatchAksUnlockBag.swift`. | `26.6+` |
 | JB-36 | B     | `patchParavirtGLESRenderer` (record `kernel-cfw-paravirt_gles_renderer`) | The `AppleParavirtGPUARM` IOKit personality (AppleParavirtGPUIOGPUFamily) in `__PRELINK_INFO` | **OpenGL ES over Metal (upstream issue #793, on in `standard`).** `gfxInitializeLibrary` (OpenGLES `libGFXShared`) takes the renderer only from the `IOAcceleratorES` service's `IOGLESBundleName` / `IOGLESMetalBundleName` registry properties and loads `/System/Library/Extensions/<name>.bundle`; with neither, every `-[EAGLContext initWithAPI:]` returns nil although Metal works. Real AGX personalities carry `IOGLESBundleName = AppleMetalGLRenderer` (j236c `AGXG14X`, cloudOS 26.4); the paravirtual one names only its Metal plugin. A personality's keys become the matched driver's property table, so the key is added after `IOClass` in the prelink XML, indented like that line; the bytes come from the leading tabs of the lines that follow, so the record is about a hundred bytes and nothing else moves. Anchor: the one personality whose `IOClass` is `AppleParavirtGPU` and `IOMatchCategory` is `IOAcceleratorES`, flat dict; already present → no-op. The patched XML is parsed back and must equal the original plus that key. No code, no instruction bytes. Gated by `applyParavirtGLES`, set from the plan; tvOS and HomePod presets block it. Draws also need the compiler plugin's GLES metadata completion and guest row 30; see "OpenGL ES in guests (2026-11-02)" and `Research/Guest/gpu_acceleration.md`. | Y |
 | JB-37 | C     | `patchForkInheritInvalidCode` (records `kernel-exp-frida_fork_inherit_invalid_code.hook` / `.cave`) | `vm_map_fork`: the `vm_map_store_entry_link(new_map, entry, 0, 0, flags)` call its share and fast-copy paths share, redirected to a `__TEXT_EXEC` cave | **Fork after Frida instrumentation (opt-in, Frida set; for vp-fuzzer's AFL forkserver, 2026-11-03).** Frida rewrites code like a debugger (`VM_PROT_COPY`, write, RX); `vm_map_protect` then associates the entry with the monitor as a debug region (`vm_map_entry_cs_associate(…, vmkf_remap_prot_copy)` → `csm_associate_debug_region`, entry bits `vme_xnu_user_debug` 27, `csm_associated` 23). `vm_map_fork` copies the entry with both bits cleared (`vm_map_entry_copy_csm_assoc`), `txm_fork_prepare` is a no-op, and the link re-associates it as ordinary signed code (`flags` = NONE): the monitor refuses the modified page and the failure path strips execute from `protection` and `max_protection`, so the child's first fault ends `CODESIGNING "Invalid Page"`. The cave changes only the link's `flags`: when the parent's entry has bit 27 and the parent (current task) holds `com.apple.private.cs.debugger` (Apple's debugger key, the one TXM's debugger gate asks for; vphone defines no entitlement of its own, 2026-11-04), it passes `vmkf_remap_prot_copy`, so the child's copy is associated as a debug region — the parent's own association, no `CS_DEBUGGED`, no csflags change, no other region. Exec and posix_spawn never run `vm_map_fork`; an unentitled parent's child is unchanged. Anchors: vm_map_fork and vm_map_protect by their panic strings; `vm_map_entry_cs_associate` and the flag (bit 42) from vm_map_protect's single-bit `mov x2` before the call, checked against the callee's `tbz x2, #42`; bit 27 from the callee's debug-path `orr` store; the hook and old-entry register from the inlined copy's inherit-permanent (`and #0x80000`) step; `IOTaskHasEntitlement` from the thread-set-state xrefs. All words from `ARM64Encoder`/`ARM64`, Capstone round-tripped; the key's padding is `0xFF` and no cave word may look free to `findCodeCave` (the first key, a zero-padded 36-byte `com.vphone.*` string, was overwritten by the C23 cave on the iOS 27 research kernel). Fail closed otherwise. 26.4 release `23E5207q`: hook `0x1CC3074`, cave `0x1B986F0`; 27.0.1 research: hook `0x1DCB074`, cave `0x1CA3630`. Guest-verified four ways (patch × entitlement). See `Research/KernelCustomFirmwarePatches/patch_fork_inherit_invalid_code.md`. | Frida set |
+| JB-38 | B     | `patchVirtioBalloon` (records `kernel-cfw-virtio_balloon`, 4 sites) | `com.apple.driver.AppleVirtIO` (`AppleVirtIOBalloonMemory::initWithCount`, `AppleVirtIOBalloonMemory::removePages`) + XNU `IOBufferMemoryDescriptor::initWithPhysicalMask` | **VirtIO memory balloon 16 KiB page ratio + unzeroed balloon buffers (issue #1005, on in `standard`, 2026-12-10).** Stock `AppleVirtIOBalloonMemory` divides `0x4000` by `1 << _PAGE_SHIFT_CONST` (`= 1` instead of `4` on 16 KiB `arm64e`) in both `initWithCount` and `removePages`, inflating 4x the requested bytes and failing deflate with `kIOReturnUnderflow` (`0xe00002bd`), and passes `options = 0x10` (`kIOMemoryPhysicallyContiguous`) to `IOBufferMemoryDescriptor::withOptions(0x10, 0x4000, 0x4000)`, zeroing every reserved page (`KMA_ZERO` / `Z_ZERO`) and permanently Stage-2-faulting it on the host. Four 1-word edits (all Capstone-matched, Keystone-verified `ARM64Encoder.encodeMovzX` / `encodeMovzW` / `encodeBicWShiftedRight`, fail-closed on partial state): (1) `initWithCount` `udiv xRatio, xB, xA` → `movz xRatio, #4`; (2) `initWithCount` `mov w0, #0x10` before `withOptions(..., 0x4000, 0x4000)` → `movz w0, #0x8000, lsl #16` (`0x80000000`, omitting `0x10` so single `0x4000`-aligned pages take `IOMallocAligned_internal` and free symmetrically via `IOFreeAligned_internal`); (3) `removePages` `udiv xRatio, xB, xA` → `movz xRatio, #4`; (4) `IOBufferMemoryDescriptor::initWithPhysicalMask` `mov x3, xFlags` before `bl IOMallocAligned_internal` → `bic w3, wFlags, wOptions, lsr #29` (clears `Z_ZERO = 0x4 == 0x80000000 >> 29` only when bit 31 of `options` is set; bits 0..1 of `0x1004`/`0x1024` are 0 so all normal callers are unchanged). Anchors: `"AppleVirtIOBalloonMemory"` in `com.apple.driver.AppleVirtIO` + the two `mov #1; lsl; sxtw; mov #0x4000; udiv` sites; `"IOBufferMemoryDescriptor"` in `com.apple.kernel` + `orr #0x10; cmp; csel hi; tbnz #5` options normalization and `cmp #0; mov #0x1004; mov #0x1024; csel eq` zflags setup (corroborated against `__ZN24IOBufferMemoryDescriptor20initWithPhysicalMaskEP4taskjyy` when `LC_SYMTAB` is present). 27.0.1 / 26.4 research (`23E5207q`): `0x10A84CC`, `0x10A84F0`, `0x10A8884`, `0x2410AF0`; also verified across 26.1 release, 26.4 release and 27.2 mix (`24B119`). Gated by `applyVirtioBalloon`; blocked in `tvos`, `tvos-4k`, `homeview`, `homepod-mini` and `visionos`. See `Research/Host/virtio_memory_balloon.md`. | Y |
 
 ### EXP-Only Kernel Methods (Reference List)
 
@@ -2239,6 +2365,8 @@ do NOT execute these).
 | 38  | `tbz` -> `nop` on the cached Neural Engine existence answer in `___deviceHasModernNeuralEngine_block_invoke`, plus the host's MIL sources for the five E5 models — **iOS 27** | TextRecognition, guest dyld shared cache; `/System/Library/PrivateFrameworks/TextRecognition.framework/cr_*_e5.mlmodelc.bundle` | **Accurate text recognition.** A VM is never given a modern Neural Engine, so TextRecognition picks CPU models whose weights the iPhone firmware does not ship. `dyld-cfw-text_recognition_ane` selects the E5 models instead and adds the `model.mil` and weights E5RT compiles them from on the paravirtual Neural Engine; local-symbol and call-target discovery, page re-attestation, undo-log revert and a journal of the added files. See "Accurate text recognition on the paravirtual Neural Engine". |    Y    |  Y  |  Y  |
 | 39  | Preserve GLES signed clip depth — **binary capability; validated iOS 26.6 / 27.1 with cloudOS 26.4** | AppleMetalGLRenderer and the GPU compiler plugin | **Keep legal negative-z geometry and correct depth rejection.** `dyld-cfw-gles_depth_clip` pairs `(z+w)/2` vertex conversion with `near=2*midpoint-far` viewport correction. Discover both setter and update data flow before writing. New unsupported pairs skip both halves; installed pairs remain coherent. Native Metal is unchanged. See the reveal procedure below and `Guest/gles_depth_clip.md`. |    Y    |  Y  |  Y  |
 | 40  | `tbnz` -> `nop` on the rotated-framebuffer branch in `CA::OGL::MetalContext::get_surface` (`ldrb wN,[surface,#0x110]; tbnz wN,#2` after `bl _CADeviceUseFramebufferCompression`; `0x184463b54` on iPad16,1 24A446) — **iOS 27** | QuartzCore, guest dyld shared cache | **iPad pointer visible in landscape.** Without framebuffer compression, which the paravirtual GPU does not report, CA creates a landscape framebuffer texture with `setRotation:3`; real iPads always render panel-native. In that rotated texture the paravirtual GPU drops shape-layer coverage from layers that do not rotate with the interface, so pointeruid's shape-masked arrow, hosted in SpringBoard's portrait-fixed pointer windows, never reaches the host view. `dyld-cfw-quartzcore_unrotated_framebuffer` takes the compression path instead; the display orientation (backboardd hit testing) is unchanged. Local-symbol discovery, branch target verified as the landscape orientation test, one site, page re-attestation, undo-log revert. Validated live by the same nop in the running backboardd; see `Guest/ipad_pointer_landscape_scanout.md`. |    Y    |  Y  |  Y  |
+| 41  | Correct internal GLES framebuffer-copy orientation — **cloudOS 26.4 transport; binary discovery across iOS layouts** | AppleMetalGLRenderer, guest dyld shared cache | **Upright blits while preserving requested reversals.** `dyld-cfw-gles_blit_orientation` complements row 31 and fixes the copy path in issue #941. Reflect destination Y in a private six-vertex copy; keep source UVs and caller storage intact. Bounded executable padding, transactional re-attestation and independent undo. Reveal and validation below. |    Y    |  Y  |  Y  |
+| 42  | No Apple binary change: SystemHook hooks `-[_MTLDevice init]` (with an add-image fallback if Metal loads lazily) and calls `class_addMethod` to install a direct `-endEncoding` forwarding to `objc_msgSendSuper` on `AppleParavirtBlitCommandEncoder`, `AppleParavirtRenderCommandEncoder` and `AppleParavirtParallelRenderCommandEncoder` — **all bases** | none (`VPhoneGuestComponents/SystemHook/VPhoneParavirtEncoder.c`, compiled into `/usr/lib/SystemHook-vphone.dylib`) | **Stop `UnionOpenPlatform` (`GMRecordManager`) and similar Metal swizzlers hanging at 100% CPU on the paravirtual GPU.** Real AGX leaf encoder classes (`AGXGxxFamilyBlitContext` / `RenderContext` / `ComputeContext`) directly implement `-endEncoding`, whereas `AppleParavirtGPUMetalIOGPUFamily` leaves `-endEncoding` on `PGSerializerCommandEncoder` / `PGSerializerParallelRenderCommandEncoder`. `UnionOpenPlatform`'s `swizzled_blitCommandEncoder` (`0x262e4`) passes `[self class]` (`AppleParavirtCommandBuffer`) instead of `[NSObject class]` as `swizzleClass` to `_GMRecordMetalMethodSwizzle` (`0x25f5c`); on AGX `class_addMethod` returns `NO` and `method_exchangeImplementations` mutates `NSObject`'s `swizzled_endEncoding` in place, masking the bug, whereas on the paravirtual GPU `class_addMethod` returns `YES`, writing the original IMP onto `AppleParavirtCommandBuffer` and leaving `NSObject`'s `swizzled_endEncoding` (`0x26348`) to tail-call itself forever (`0x263a4: b objc_msgSend`) until FrontBoard's ~19 s `scene-create` watchdog kills the app (measured in `com.kiloo.subwaysurf.cn` 7.08.0). Ships with `system-launchdaemons-boot-environment` (rolls out via `cfw update-environment`); keeps SystemHook free of a `-lobjc` link dependency via `dlsym`. Host test: `make -C VPhoneGuestComponents test-paravirt-encoder`. Validated live on `ipad-mini` (iOS 27.0.1 `24A446` + cloudOS 26.4 `23E5207q`) with both an `arm64e` Metal probe and an `arm64` probe `dlopen`ing the unmodified `UnionOpenPlatform.framework` from `com.kiloo.subwaysurf.cn` 7.08.0 (blit copy readback exact, render and parallel render passes `MTLCommandBufferStatusCompleted`). See `Research/Guest/gpu_acceleration.md` ("Leaf Encoder `endEncoding`"). |    Y    |  Y  |  Y  |
 
 ### Swift port status — the eight DSC patchers (2026-09-23)
 
@@ -4934,6 +5062,95 @@ it was not ("Invalid root hash", `apfs_sealvolume` exit 65 in
 - `createDigestAndHash` mounted the image writable only to unmount it again
   for `apfs_sealvolume`, which needs the device; the mount changed the volume
   after the mtree described it. It attaches the image with `-noMount` now.
+- The cloudOS restore ramdisk, not the iOS version, decides whether the
+  restore runs `mtree -m` at all (2026-11-24). Its `restored_external` reads
+  the restore option `SealedVolumeUseFastMtree` (`seal_system_volume`, the
+  caller of the routine that logs "Fast mtree path enabled."). When it is
+  set, restored skips `mtree -m` and writes `MODIFICATION` from the root
+  entry's time, cut to whole seconds. Otherwise `mtree -m` runs as above.
+  The option's default is in the binary: `mov w2, #0x0` in cloudOS 26.4
+  (23E5207q), `mov w2, #0x1` in cloudOS 27.2 (24B115). The two seal options
+  next to it default to `APFSShouldSealSystemVolume()`. Neither ramdisk has
+  the `/usr/local/share/restore/options*.plist` that restored reads
+  defaults from. The host cannot set the option either: restored copies only
+  its allow-list of host restore options, which does not include it, and the
+  logged "Restore options:" never show it. The merge chose the fast-path
+  time for every iOS 27 image (00e9b5e7, verified on cloudOS 27.2). So
+  iPhone17,3 27.2 (24B119) `minimal` on the recommended cloudOS 26.4 sealed
+  with the root's `1792721395000000000`. The restore logged "Fast mtree path
+  not enabled", its `mtree -m` took the first edited entry
+  (`1795503051267718103`), and `apfs_sealvolume` failed with "Invalid root
+  hash" (exit 65). The same restore on iOS 26.5, and `standard` 27.2, which
+  restores Apple's own image and root hash, were unaffected. The choice
+  follows the cloudOS version in the hybrid `BuildManifest.plist` now:
+  `usesFastMtree(cloudOSVersion:)`, from 27 on. Setting `ReleaseType
+  Internal` only makes ramrod pass `-a` (allow a root-hash mismatch). The
+  seal then succeeds, but the volume's hash is not the manifest's, and the
+  first boot panics: "APFSX: could not validate root hash Authentication
+  error (80)".
+
+  Checked the same day on a fresh `minimal` iPhone17,3 27.2 / cloudOS 26.4
+  VM: the restore logged "Fast mtree path not enabled" and "Timestamp set by
+  B+I is 1795507764620263876", equal to the host's `Modification time`. The
+  seal passed, and the first boot logged "successfully validated on-disk
+  root hash". That boot still panics, for a separate and known reason:
+  "initproc failed to start … Library not loaded: /usr/lib/libSystem.B.dylib"
+  after "syscall to map cache into shared region failed" (`check_np` errno
+  12). The iOS 27 cache plus its 512 MiB `maxSlide` does not fit the 26.4
+  kernel's 6 GiB shared region (rows JB-20b and 10 below). `standard` fixes
+  that with `kernel-boot-shared_region_size` and `dyld-boot-maxslide`, but
+  `minimal` selects no kernel patch and its `cfw install` writes nothing. A
+  `minimal` iOS 27 guest therefore boots only on a cloudOS 27 kernel (#931).
+
+  Zeroing `maxSlide` in the merge before the seal was tried the same day and
+  dropped, because it does not make the pairing boot:
+
+  - iPhone17,3 27.2's merged cache spans `0x18FC94000`. That is more than the
+    region's `0x180000000` even at slide 0, so only a wider region helps:
+    `kernel-boot-shared_region_size` (`0x1C0000000`, `standard`) or a
+    cloudOS 27 kernel.
+  - iPad16,1 27.0.1 (24A446) fits at slide 0 (span `0x17D088000`). With
+    `maxSlide` zeroed in the merge, the restore sealed, the first boot
+    validated the root hash and logged "dyld cache mapped system-wide", and
+    launchd ran its early boot tasks. Right after `init-exclavekit` it
+    aborted: "initproc exited -- exit reason namespace 2 subcode 0x6"
+    (SIGABRT). A `standard` 27.2 guest on the same cloudOS logs "Early boot
+    complete" at that point. The panic has row 16's signature: iOS 27's
+    libSystem crashes when the 26.4 kernel has no
+    `security.mac.lockdown_mode_state_public` sysctl, and `standard` patches
+    it with `dyld-boot-lockdown_mode`. The abort message itself was not read
+    on this guest.
+
+  So `fw prepare` and `fw patch` refuse a restore image (`minimal`) for an
+  iPhone or iPad iOS 27 base on a cloudOS 26 kernel
+  (`FirmwareRestoreImagePatchSet.cloudOSRefusal`). The refusal names the
+  release's own research board cloudOS and its URL when the catalog has one
+  (27.2 → cloudOS 27.2, 24B115), or else `standard`. Launchpad still
+  recommends cloudOS 26.4 for iOS 27.2, which `standard` needs, so a
+  `minimal` 27.2 machine has to be given cloudOS 27.2 explicitly.
+
+  Checked on main ed3abee9 plus this change, 2026-11-24: a fresh `minimal`
+  iPhone17,3 27.2 (24B119) on cloudOS 27.2 (24B115), 4096 MB. The host sealed
+  with the root's `1792721395000000000`, the restore logged "Fast mtree path
+  enabled" and the same timestamp, and the first boot validated the root
+  hash. launchd logged "Early boot complete", and Setup Assistant came up with
+  vphoned answering. Developer Mode was armed during Setup Assistant, and a
+  restart showed PreBoard's "Ready to Enable Developer Mode". Tapping Enable
+  turned it on (`developer_mode.status` enabled). After `setup.skip`, the
+  Home Screen was up. A cold stop and start logged "AMFI: Developer Mode Is
+  On", with no panic and the Home Screen back. PreBoard draws in a secure
+  window: `screen.screenshot` and the host automation screenshot return
+  black for it, while the VM window shows it. vphoned's
+  `developer_mode.enable` only arms. Called again at PreBoard, it re-arms
+  for the next boot and does not confirm.
+
+  With that refusal, the seal fix above changes no catalog pairing on an
+  iPhone or iPad: an iOS 27 base meets a cloudOS 27 ramdisk, which takes the
+  fast path either way, and an older base meets a 26.x one, which takes
+  neither. It matters wherever the two versions disagree: a restore image on
+  a guest the refusal does not cover (a watch base of 27 on a cloudOS 26
+  ramdisk), any base older than 27 on a cloudOS 27 ramdisk, and the cloudOS
+  26 pairing should a future change lift the refusal.
 
 On macOS 26.6.2 two more steps failed (2026-10-23, Mac mini M4):
 
@@ -5285,6 +5502,46 @@ entry, which failed PAC on `retab`). On 2026-10-20 the staged volume's kernel
 and all 124 kext executables were byte-identical to the research mix that
 booted to Setup with working touch.
 
+#### watchOS 27.2
+
+`watch_27.2_24S116` links the watchOS kexts of the Watch7,18 27.2 (24S116)
+IPSW against the cloudOS 27.2 (24B115) kernel of the iPhone recipe
+`27.2_24B119`. 24S116's kernel (xnu-13432.44.3) is the 27.2 build closest to
+the base's (42.3); 24S118 is 44.4. Both kernels have the same KPI symbol sets
+and C++ kernel class sizes, every watch family class a VM or donor kext
+subclasses has the size it has in the base, and both caches were built by
+KernelManagement 514.40.8, so the kmutil of the iPhone recipe links it.
+
+| Source | Kexts |
+| --- | --- |
+| `watch7c_27.2_24S116` | 113 (106 + 7 KPI): 26.4's watchOS set without `hfs.kext` (gone in watchOS 27), plus `security.Image4` (APFS) and `EXBrightCalibrationConsumer` (light sensor) by OSBundleLibraries |
+| base: 24B112 `kernelcache.release.vresearch101` | 11, as for 26.4 |
+| `vphone600_26.4_23E5207q` | 6, as for 26.4 |
+
+The watch map is BinDiff against the 23E5207i KDK; the base map is the
+iPhone recipe's with the fixes the watch kexts' imports need (226 watch and
+148 base kernel fixes, about 6,400 family and class labels). Each watch-kext
+kernel import is checked three ways: the watch-to-base alignment, the macOS
+27.2 vmapple names reached from each side, and the branch targets of both
+functions. The last check is needed because an alignment anchored on a wrong
+label agrees with it. The watch's `_ifnet_reference` sits on the entry of
+`ifnet_release`, and the alignment passed it. Placeholder names (`fN`) also
+collide across builds: the watch's ENODEV stub carried the name the base
+gives ENXIO, and IOUSBHostFamily's indices are 2 apart. Every family import
+of the base and donor kexts is checked again by code against the watch build.
+Constructor twins are told apart by the vtable they store, destructor twins
+by their tail call. The research notes are in
+`data/27.2 watchOS/mix/README.md`. Offline (2026-11-23), kmutil 514.40.8 linked
+all 130 bundles from the mix extraction (0 unresolved of 35,520 imports), and
+`KernelCollectionStubCalls` made every stub call direct and resealed
+corecrypto. The kernel patch finders miss `apfs_seal_broken` in the watch's
+APFS. The `watchos` preset applies no kernel patch.
+
+From Launchpad's CLI (2026-11-24), the `watchos` preset linked the mix,
+restored, installed the CFW and booted to a vphoned ping. watchOS 27.2 ships
+the watch speaker graph as `graph_configurations.plist` instead of
+`graph_configurations_halspp.plist` (see `Research/Guest/watch_audio.md`).
+
 ### Device tree
 
 The installed tree presents N227b through the board copy iPad and Apple TV
@@ -5562,6 +5819,14 @@ The toolchain is checked with `kmutil create --help` before it is kept in
 - 27.2 kexts call `strcmp` in the kernel's `__bootcode` through their auth stubs,
   so `KernelCollectionStubCalls` takes a stub target in `__TEXT_BOOT_EXEC` as
   well as `__TEXT_EXEC`; it refused the 27.2 mix before.
+- X1-only macOS 27+ hosts (e.g. Mac18,5 Apple M6, issue #1023) carry only
+  `dyld_shared_cache_arm64e_x1*` without an unsuffixed `dyld_shared_cache_arm64e`.
+  `KernelCollectionToolchain` now falls back to `dyld_shared_cache_arm64e_x1` and
+  `kmutil`'s `arm64e.x1` slice (subtype 12), `DyldCacheDylibExtractor` lifts
+  subtype-12 `libKernelCollectionBuilder.dylib` images with
+  `DYLD_CHAINED_PTR_ARM64E_USERLAND24` fixups and PAuth_LR return terminators,
+  and `StageBundle.sh` builds `libvphone-kmutil-shim.dylib` universal (`arm64e` +
+  `arm64e.x1`) when the compiler supports `arm64e.x1`.
 
 ### The iPhone XS Max guest
 
@@ -6895,6 +7160,43 @@ tests and native fixed/relay regressions are recorded in
 
 > **Duo: a hardware-shaped inner display, and DeviceHub's controls (2026-10-29 late, PR Lakr233/vphone-cli#774):** supersedes the clone redirect above and closes both of its open items. In `system-springboard-cfw-fold_display`, backboardd's inner `CAWindowServerVirtualDisplay` is now a portrait 2007×2853 framebuffer at 3× (the simulator's inner `CADisplay`), its `extendedProperties` adding `DisplayRotation` 270, `DisplayScale` 3, `ChromeIdentifier` `com.apple.dt.devicekit.chrome.phone14` and `DeviceCornerRadius` 55 beside `DeviceSurfaceType` 2; its one 120 Hz timing is 2007×2853; the digitizer's 270° position turn and both clone hooks (`addClone:options:`, `removeClone:`) are removed; SpringBoard's compositor draws the inner display's frames onto the panel without a turn. SpringBoard lays the inner UI out at interface orientation 90 into that framebuffer. Row 26's `libdevicehubfix`: `dtremotedisplayd` answers `0x184` (adds `0x100`, drops system audio `0x8`, video output by display ID: DeviceHub draws each integrated panel from its own stream and shows its pose controls only then); in `dtdeviceinfod`, `CADisplay` `displayType` answers 0 (integrated) and `pointScale` 3 for the display named `VPhone Duo Inner`; the `CMAngleManager` stand-in skips `-[CMAngleManagerInternal stopAngleUpdatesPrivate]` (reached from `-[CMAngleManager dealloc]`, it asserts the real hinge notifier is available and aborted `dtdeviceinfod` whenever DeviceHub reconnected), its `minAngleDegrees`/`maxAngleDegrees` return floats, and its `angleDegrees`, `mechanicalAngleDegrees` and `velocityDegreesPerSeconds` return floats, as `dtdeviceinfod`'s `CMAngle_Bridge` declares them (`Tf`, read from `s0`): doubles read as 0° for every whole angle, which in book (where DeviceHub takes the angle from this stream) drew the device nearly shut and focused the cover; `CMDeviceStateManager`'s A is the device orientation vphoned publishes (`VPhoneDeviceOrientation`). vphoned (no binary change) decodes DeviceHub's vendor-defined HID controls (usage page `0xFF61`, usage `0x5B`, an IOKit binary-serialized dictionary from the DDI's `dtuhidd`) and folds or turns through `display.posture`'s paths. **Validated on iPhone19,4 27.1 (24A94425), sbdisplay-duo:** open and closed from DeviceHub's buttons follow and settle; book at 130° (DeviceHub's preset) draws the inner face upright with a vertical crease, as DeviceHub draws a simulator Duo; open and book fill the panel without black bars; 48 scripted folds over every path came back in the expected orientation; `display.rotation` 0/90/180/270 on the open inner panel turns it and DeviceHub's model with it. **Open:** DeviceHub's orientation picker and its book button were not pressed since the float fix (both run the paths measured above). **With the foldable product-id** (on in standard since Lakr233/vphone-cli#778) both `dtdeviceinfod` stand-ins (`CMAngleManager`, `CMDeviceStateManager`) step aside for CoreMotion's own managers, and locationd's relay takes DeviceHub's controls itself (dtuhidd's avpCustom service has the host controls' usage) while vphoned keeps the virtual hinge on each slider value and lights a sleeping cover before an opening run; measured on sbdisplay-duo, one guest fold per DeviceHub click. **2026-10-30:** in `system-springboard-cfw-fold_display` FoldDisplay turns SpringBoard's fold fade to black off for folds made awake (`SBDeviceContinuousFoldInteractionSettings.fadeToBlackEnabled`, via `+[SBDeviceContinuousFoldInteractionDomain rootSettings]`; kept for a fold that starts with the panel off or just lit, where it hides the inner content the effect carries over) and hands the shared panel to the inner display inside the primary-swap callback, so opening out of closed shows a few dark frames instead of 0.12 to 0.2 s of black (`Research/Guest/iphone_duo_bringup.md`, "the fold's fade to black on one panel").
 
+### Duo scanout handoff when closing (2026-12-07)
+
+On iOS 27.2, SpringBoard can report the cover as primary and complete the
+fold while keeping the outgoing inner display lit for three seconds. The
+`primaryWindowScene` getter can still name the outgoing scene during that
+overlap, leaving the shared scanout on a black inner display. FoldDisplay
+uses the built-in scene in the primary-swap callback as the scanout owner
+while both panels request power. Once one panel stops requesting power,
+FoldDisplay reads the coordinator again.
+
+Measured on an iPhone19,4 guest (24B91020) with a foreground UIKit app and
+Settings. Closing from full or partial open through Device Hub and closing
+directly with `display.posture` reproduced the sustained black interval on
+stock 2.19.0. The updated component eliminated that interval in four
+matched checks. Two checks sampled a single black frame. The inner
+backlight still stayed on for SpringBoard's three-second prewarm.
+
+On a longer-running guest the power hooks continued to run, but neither
+direction logged the primary-swap callback. Closing again left the shared
+scanout on the inner display until its prewarm expired. To reproduce this
+independently of the trigger, a diagnostic build ran SpringBoard's original
+callback and skipped only FoldDisplay's handling of a cover destination.
+The cover was already primary in both the coordinator and the resolver's
+applied modes while FoldDisplay retained the previous inner destination.
+
+The callback destination now expires when the coordinator agrees or a new
+transition begins. A short, coalesced check of the coordinator after a
+content-mode transition or a power request that lights both panels also
+handles interactive swaps that finish later or bypass the observer. The
+check follows the committed primary scene. During the injected failure, a
+cover handoff took place before inner-display prewarm expired in four checks
+(open, book, just unlocked, and locked). No sampled frame was fully black.
+The build without fault injection also completed 12 consecutive open/close
+cycles through Device Hub and direct posture requests, including book and
+after wake. The longest sampled black interval in that run was 0.41 s.
+The cause of the natural callback omission has not been isolated.
+
 ## HomeView shell Metal compiler lookup (2026-10-30)
 
 The existing `system-breadboard-exp-mach_lookup` patch now also appends exactly
@@ -7106,6 +7408,55 @@ existing viewport/scissor path at constructor entry only while the installer
 marker exists, preserving explicit environment values. It avoids the private
 IOSurface attachment `yInvert` flag that had no effect in PV controls.
 No Apple binary changes; opt-out removes the marker.
+
+**Framebuffer copies, `dyld-cfw-gles_blit_orientation` (row 41).** The existing
+upper-left setting fixes ordinary draws, but the internal blit disables viewport
+transformation and PV loses attachment Y inversion. This leaves the Analytics
+chart in [issue #941](https://github.com/Lakr233/vphone-cli/issues/941) inverted
+even with `AGX_GL_VIEWPORT_INVERT_CONFIG=UPPER_LEFT` active.
+
+Reproduce with GLES 3: render an asymmetric quadrant pattern into a single-sample
+RGBA8 renderbuffer, then `glBlitFramebuffer` to a same-size `CAEAGLLayer` drawable
+with equal full-size rectangles, `GL_COLOR_BUFFER_BIT` and `GL_LINEAR` or
+`GL_NEAREST`, followed by `presentRenderbuffer:`. The copy is inverted while an
+ordinary drawable draw and an offscreen-destination control are correct.
+Reversing the destination Y bounds must still reverse the corrected image.
+
+Reveal `_gldBlitFramebufferData` and `GLDContextRec::updateRenderViewport` within
+their symbol-bounded executable spans. Follow the origin-byte comparison with
+1 through the framebuffer/data/height loads and subtraction. Accept the iOS 26
+indexed byte load and iOS 27 ADD/LDRB layout; resolve actual selector targets,
+including shared ObjC stubs. Prove both position/UV submissions and six-vertex
+triangle draws with viewport transformation disabled, consistent encoder and
+context lifetimes, and six float4 Z/W pairs from the `(0, 1)` literal. The second
+pass's pre-indexed slot load is valid; a post-indexed load is not equivalent.
+
+Two BLs reach a generated 196-byte wrapper. For origin 1 it copies all six
+positions and changes only `Y = height - Y`; other origins tail-call the original
+setter. Source UVs, caller storage and the native ABI stay intact. The wrapper
+uses bounded executable `__TEXT` page-tail padding before the next image,
+separate from older header trampolines. Mixed calls, an occupied/orphaned body
+or a changed previous program are refused before writing. Writes, re-attestation
+and readback use the existing DSC transaction; repeats write nothing and undo
+restores original bytes and page hashes without undoing other patches.
+
+The default iPhone preset selects it for cloudOS 26.4 without an iOS-userland
+whitelist; non-iPhone presets exclude it. Discovery misses skip a new correction
+or preserve an installed GLES group coherently. Use the existing patch selection
+and environment-update flow to apply/revert, or
+`cfw patch-gles-blit-orientation <cache> --dry-run` for read-only discovery.
+
+Original iOS 26.1 (23B85), 26.6.2 (23G90) and 27.1 (24A94425) caches pass discovery,
+apply, repeat, serialized undo and mapped-cache byte-identity checks. These are
+binary checks, not runtime coverage for all three userlands. Production-generated
+bytes on iOS 26.6.2/cloudOS 26.4 pass a separate local GLES 3 reproducer's 18
+single-sample cases, with 288 screen and 288 readback samples, including reversed,
+clipped and scissored copies and depth/stencil attachments. Off/on/off controls
+restore the original failure. The empty TikTok chart's labels, baseline and grid
+also become upright only with the correction. Populated charts remain untested.
+The MSAA diagnostic requests four samples and stays black in both states despite
+no GL error; its actual sample count and root cause remain unverified. Runtime trials
+used private process pages; persistent environment update/reboot remain untested.
 
 **Descriptor, `dyld-cfw-metal_vertex_id_format` (row 32).** Resolve Metal's
 image-local `PipelineLibrarySerializer::serializeVertexDescriptor` and format
@@ -7527,6 +7878,10 @@ earlier `minimal-ctf` machine's log). `standard` avoids it with
 sealed system, so `filesystem-exp-launchd_jetsam_panic_guard` applies the same
 `CustomFirmwareJetsamPatcher` change in the merge. With it, the same
 `devicectl` call mounts the DDI, `dtappserviced` starts, and the guest stays up.
+The cause turned out to be the device tree, not launchd: see "Answers for
+vphone600's syscfg placeholders" below, whose
+`devicetree-exp-syscfg_placeholders` is on in `minimal`. The guard stays a
+part of Userspace debugging, where it costs nothing.
 On HomePod, launchd is patched for the persona adapter, which returned before
 the jetsam verb; `cfw install` now applies both to the one copy.
 
@@ -7616,6 +7971,20 @@ the test page's 2D canvas.
 lets SystemHook supply the two overrides in MobileSafari's volatile argument
 domain at startup. Blocking the patch removes the marker on the next CFW
 environment update. See the [Safari validation in the transport notes](Guest/ios18_gpu_transport.md#safari).
+
+**Astronomy and Safari guest rendering (2026-11-18).** On iPhone SE 3 with
+iOS 17.7 and cloudOS 26.1, the Astronomy poster's Calliope sky mesh draws
+corrupt triangles behind otherwise intact planets. The selectable
+`system-systemhook-cfw-ios17_astronomy_background` fallback omits that indexed
+background draw and preserves star sprites and planet rendering. The installer
+sets the marker only with the validated legacy GPU transport present. See
+[Astronomy background](Guest/ios17_bringup.md#astronomy-background).
+
+The existing Safari marker on iOS 18.6 now also sets
+`CanvasUsesAcceleratedDrawing` to false through Cocoa's WebKit preference API
+before a MobileSafari page is created. The GPU-process preference alone
+does not control accelerated buffers created in WebContent. See
+[Safari](Guest/ios18_gpu_transport.md#safari).
 
 ## Re-sealing through the shared CodeResources (2026-11-05)
 
@@ -7741,10 +8110,24 @@ certification. See [the recipe, evidence and limitations](Firmware/visionos_brin
 
 - `preboot-exp-visionos_virtual_product` changes only the known generic VM product
   token to native V201. The board identity remains RealityDevice14,1. The
-  existing Preboot composition backup provides reversal.
+  existing Preboot composition backup provides reversal. The selection is also
+  available for visionOS 27.2 with the 26.4 donor after the 27.2.1 stock
+  virtual-product boot aborted in wakeboardd's HMD product lookup.
+  The cloudOS 27.2 research-board mix also starts wakeboardd with the V201 token.
+- An environment-only update applies the visionOS Mach-O platform to the staged
+  GPU compiler plugin, as a full install already does. Without that step the
+  update replaces the working platform tag with iOS, and `MTLCompilerService`
+  refuses to load the plugin during composite pipeline creation.
+- `system-datamigrator-exp-visionos_windowless_progress` selects the native path
+  that continues without a migration progress window. It preserves the gathered
+  plugin count and skips only window construction. The patch checks the pristine
+  24N124 executable digest and re-attests the changed code page. On an untrimmed
+  24N124 guest, native data migration finished after the update and the progress
+  window no longer crashed. The desktop was still black during that check.
 - `system-launchdaemons-exp-visionos_nonfatal_services` journals only panic-on-crash
   policy fields for polarisd, realitycamerad, realitycoprocessorloaderd and arkitd.
-  It retains the native jobs; it does not emulate their hardware.
+  It retains the native jobs. The release gate also covers visionOS 27.2 after
+  the 27.2.1 restore reboot reached launchd and panicked on realitycamerad.
 - `system-launchd-exp-visionos_uxm_ipc` injects a PID-1-only adapter for two exact
   UXM/Polaris lookups absent from the PCC sandbox. Each optional display rule
   has a separate selection and root-owned marker:
@@ -7754,6 +8137,9 @@ certification. See [the recipe, evidence and limitations](Firmware/visionos_brin
   `system-launchd-exp-visionos_wakeboard_system_ipc`.
   Rules validate audit token/PID version, executable/signing identity, operation
   and filter type; other checks retain the native function's ABI and errno.
+  The 27.2.1 test on the 26.4 donor observed UXM to Polaris and backboardd to
+  HMD properties, presentable-owner and system-setter lookup failures. Only those selections
+  gained applicability to this pair. The other display services retain their gates.
 - `system-launchd-exp-visionos_environment_ipc` adds a separate root-owned
   `/usr/lib/vphone-visionos-environment-ipc` marker for RealityEnvironment's
   lookup of `com.apple.surfboard.environmentservice`. The 2026-11-08 runtime
@@ -7946,7 +8332,8 @@ image, whose trust cache is rebuilt anyway. The temporary cloudOS restore that
 recovers the GPU driver now also sends cloudOS's own `Ap,OSEnvironment`.
 In environment 6 AMFI enables Developer Mode only in its research build; the
 research-board kernel mix takes AMFI from the release kernel, so a research-board
-guest has none (the note has the disassembly).
+guest has none (the note has the disassembly). Giving it back was tried and
+dropped: TXM runs only platform code there (the note, "Developer Mode").
 
 iOS 27.0.1 with cloudOS 26.4 panicked in environment 6 (dyld mounted no OS
 cryptex, launchd found no libSystem; 2026-11-12), and the box was refused for
@@ -8048,3 +8435,481 @@ starts the kernel, so `IM4PHandler` keeps them. Not known: whether a host before
 macOS 27.2 stops the same way. cloudOS 18.5 (22F76) and 18.6 (22G86) each
 match one site, 26.1 (23B85) and 26.4 (23E5207q) none; the other 18.x SPTMs
 were not read.
+
+## Free personal-team apps offline: ReleaseType Internal (2026-11-18)
+
+**Symptom.** An app Xcode signs with a free Apple Account installs on a
+`minimal` guest but does not launch, and Settings' Verify App fails. The guest
+log shows `online-auth-agent: Failed to copy activation record`
+(MobileActivation -1), then "Could not perform authorization attempt" and
+`MDMProvisioningProfileTrust … error 4`. A free team's profile needs an online
+authorization signed with the activation record's identity; a guest activated
+without Apple's servers has none, and only Apple can sign one. A paid team's
+profile does not ask.
+
+| Patch | Component | Change |
+| --- | --- | --- |
+| `filesystem-exp-internal_release_type` | SystemVersion.plist, before the reseal | No byte change. Sets `ReleaseType = Internal` in `/System/Library/CoreServices/SystemVersion.plist` and the merged OS cryptex's copy, and adds `/usr/share/misc/os_variant_override` = `content,diagnostics,ui,security`. libmis's `MISValidateSignatureAndCopyInfoWithProgress` clears `RespectUppTrustAndAuthorization` and `OnlineAuthorization` when `MGGetBoolAnswer("IsVirtualDevice")` and `MGCopyAnswer("ReleaseType") isEqualToString:@"Internal"` (26.5 `0x1BBFB8CB0`; 27.2 `0x22601D4C0`, both answers cached once per process). MobileGestalt's `ReleaseType` is the SystemVersion.plist key, falling back to an os_variant check only when the key is missing (26.5 `0x1B1BEDDA4`). A free personal team's profile otherwise needs an online authorization signed with the activation record's identity, which a guest activated without Apple's servers lacks (`online-auth-agent: Failed to copy activation record`). The free-team fix of row 17 without touching libmis; the override keeps os_variant on customer behaviour. On in `minimal` for iPhone and iPad guests; a watch is left alone. |
+
+Stock iOS 27.2 has no `ReleaseType` key and no override file. What still sees
+"Internal" is anything that asks MobileGestalt for `ReleaseType` or reads
+SystemVersion.plist itself. Checked on iOS 27.2 (24B119) with cloudOS 27.2,
+normal environment, Developer Mode on: a free team's app built with Xcode ran
+without the online authorization.
+
+**Who else reads it.** 95 images in the iOS 27.2 (24B119) shared cache hold the
+string `ReleaseType`. Besides libmis, libMobileGestalt and CoreFoundation, they
+include:
+- software update and assets: MobileSoftwareUpdate, SoftwareUpdateCore,
+  SoftwareUpdateServices, SoftwareUpdateController, MobileAssetDaemon;
+- diagnostics and crash reporting: OSAnalytics, DiagnosticRequestService,
+  AutoBugCaptureCore, SymptomDiagnosticReporter, CoreCaptureDaemon, PowerlogCore;
+- activation, backup and installation: MobileActivation, MobileBackup,
+  InstalledContentLibrary, ContainerManagerCommon;
+- Security, UIKitCore and BaseBoard;
+- `libsystem_darwin`, whose os_variant checks the override above keeps on
+  customer behaviour.
+
+Most of the rest are accessories, media and analytics frameworks. Only libmis's
+check has been followed in code. The others may still see "Internal" when they
+ask MobileGestalt or read the plist themselves. On the guests tested with it
+(18.6, 26.5, 27.2), SpringBoard, Settings, pairing, the Developer disk image and
+app installation worked, and on 27.2 so did a sysdiagnose. These were not
+compared side by side with an unpatched guest. Software Update, MobileAsset
+downloads and crash report submission need Apple's servers and were not
+exercised.
+
+## Developer Mode and NVRAM: LLB skips the PCC scrub (2026-11-19)
+
+**Symptom.** Settings › Privacy & Security › Developer Mode › Restart on a
+`minimal` guest: AMFI logs `AMFI: armed security boot mode: 2` and the kernel
+writes `security-mode-change-enable=2` to NVRAM, but the guest comes back with
+Developer Mode off and no PreBoard prompt (`AMFI: finished: 0 1`). Guest RAM
+after boot holds `/chosen/security-mode-change-enable = 0`, and the variable is
+gone from `nvram.bin`. Other variables iOS writes for itself are lost the same
+way.
+
+**Cause.** The vresearch101 LLB has iBoot's handler (27.2 RELEASE `0x2572C`:
+getenv, unsetenv, save NVRAM, set the `/chosen` property), but it runs after a
+PCC NVRAM scrub in the LLB's init (`0x56FC`, called at `0x36A0`). Unless
+`boot-command` is `upgrade`, the scrub reads 21 keep-list names (22 in
+RESEARCH_RELEASE: auto-boot, boot-volume, boot-breadcrumbs,
+one-time-boot-command, stress-rack, the `krn.*` and obliteration state,
+darwin-init, ...), clears every variable that came from NVRAM (IPC message 13,
+`0x5C020`), sets the kept ones again and saves NVRAM (`0x5E7C`). The request is
+not kept, so the handler's getenv returns its default 0. Found by static
+reading of the LLB; the scrub is the same in RELEASE and RESEARCH_RELEASE.
+
+**Only PCC boot loaders scrub.** The scrub is in every Private Cloud Compute
+boot loader read so far and in no iPhone one. All images are plain LZFSE, no
+KBAG, so they were read directly (`ipsw img4 im4p extract`, Xcode
+`llvm-objdump`):
+
+| Image | Keep list |
+| --- | --- |
+| vresearch101 RELEASE 26.4β, 26.4, 26.5, 27.2 | 21 names |
+| vresearch101 RESEARCH_RELEASE 26.5, 27.2 | 22 (adds boot-args, epdm-skip-nvram) |
+| j226c and j236c (PCC servers) RELEASE 27.2 | 21, the same as vresearch101 |
+| j226c and j236c RELEASE 26.5 | 14 (no darwin-init or obliteration state) |
+| vresearch101 RELEASE 18.6 | 11 |
+| j236c RELEASE 18.6 | 5 |
+| iPhone17,3 (d47) LLB and iBoot 26.5, 27.2, RELEASE and RESEARCH_RELEASE; iPhone11,x 18.6 | no scrub |
+
+In the iPhone17,3 27.2 LLB the init step that calls the scrub on vresearch101
+(the same breadcrumb tags around it, `0x4080` → `0x62C4`) only loads NVRAM and
+runs the Developer Mode handler. None of `boop-storage-nonces`, `darwin-init`,
+`oblit*` or `epdm-skip-nvram` occurs in an iPhone image.
+
+**What the scrub costs a guest.** Watching `nvram.bin` on the host through a
+restart of a `minimal` 27.2 guest: with the stock LLB the store drops from 46
+to 24 entries when LLB saves, losing `fm-activation-locked`, `fm-locktype`,
+`fm-spstatus`, `StartupMute`, `SetupCountryOverride`,
+`lca_wifi_country_override`, `user_language_enum` and
+`com.apple.System.rtc-offset`; iOS writes some of them again later in the boot,
+the Find My ones not within 150 seconds. With the patch nothing is dropped.
+
+**What stays the same.** iBoot reads only the names in its own NVRAM table
+(vresearch101 RELEASE `0xABB60`, 44 entries; the lookup at `0x3508` marks any
+other variable from NVRAM with flag 4, and getenv returns NULL for it at
+`0x5B354`). `boot-args` is in the table only in RESEARCH_RELEASE, so a guest's
+`boot-args` still does not reach a RELEASE kernel (`0x1BF70`). The names LLB
+does read and the scrub used to clear (`boot-command`, `recovery-boot-mode`,
+`upgrade-retry`, the panicmedic counters, `backlight-level`, the boot nonce)
+now persist as on an iPhone, so a guest can leave itself in recovery as a
+device can. The scrub could already be skipped without a patch by setting
+`boot-command=upgrade`.
+
+| Patch | Component | Change |
+| --- | --- | --- |
+| `llb-exp-nvram_scrub_bypass` | LLB | The scrub's first test, `cbz x0, scrub` after the `bl` that looks up `"boot-command"` (its `x0`), becomes `b done`, the target of the `cbz w0, done` that follows the `bl` comparing it with `"upgrade"`; that path skips the scrub and its save. Matched within 0x800 bytes after each reference to the keep list's `stress-rack` entry (the same test also occurs outside the scrub): the lookup must be a `bl` whose `x0` is `adrp/add "boot-command"`, the first `cbz` must test `x0`, the compare must be a `bl` whose `w0` the second `cbz` tests, and the first `cbz` must land right after the second. Exactly one such site must exist; when the preset selects the patch, a miss or a second site fails `fw patch` instead of booting a guest whose Developer Mode never latches. Sites (`cbz` → `b`): 27.2 24B115 RELEASE `0x5BFC` → `0x5E80`, RESEARCH_RELEASE `0x5F00` → `0x6188`; 26.4 23E5207q, 26.4 23E244 and 26.5 23F75 RELEASE `0x55C0` → `0x5824`, RESEARCH_RELEASE `0x5878` → `0x5AE0`; 22G86 (iOS 18.6's cloudOS) RELEASE `0x5314` → `0x53E8`, RESEARCH_RELEASE `0x5628` → `0x56FC`; j236c RELEASE 27.2 `0x60B8` → `0x633C`. On in `minimal` and `watchos`; every other preset, `experimental` included, blocks it. |
+
+**Checked** on a new `minimal` iPhone17,3 iOS 27.2 (24B119) guest with cloudOS
+27.2 (24B115), normal environment, stock kernel and TXM: a restart keeps every
+variable in `nvram.bin` (`fm-*`, `StartupMute`, `SetupCountryOverride`,
+`user_language_enum`). Arming Developer Mode gives `AMFI: delaying developer
+mode latching...` on the next boot and PreBoard's "Ready to Enable Developer
+Mode"; Enable turns it on (`developer_mode.status` enabled), the LLB's handler
+deletes the request from `nvram.bin`, and the next boot reaches Setup Assistant
+with `AMFI: Developer Mode Is On` and no prompt. The control, the same guest
+with the stock `cbz` word, lost the variables at LLB's save. The match finds exactly one
+site in every vresearch101 LLB from cloudOS 18.6 (22G86) to 27.2, RELEASE and
+RESEARCH_RELEASE; a selected patch that finds none, or more than one, fails
+`fw patch`. Not checked: which variables guest userland may write.
+
+iOS 27.2 needs cloudOS 27.2 here. On the cloudOS 26.4 beta a `minimal` iOS
+27.2 guest does not come up with or without this work: without it,
+`apfs_sealvolume` fails with error 65 during the restore; with
+`filesystem-exp-internal_release_type`, ramrod seals with `-a`, the seal
+succeeds, and the first boot panics on "APFSX: could not validate root hash
+Authentication error (80)" (reported in review, not reproduced here). Both
+came from the merge sealing with the fast-mtree time, which only a cloudOS 27
+ramdisk uses. With that fixed, the 26.4 kernel's shared region and the
+lockdown-mode sysctl still stop the first boot, so `fw prepare` now refuses
+the pairing. See "The cloudOS restore ramdisk, not the iOS version, decides"
+in the `minimal` notes.
+
+**Side effects: what now survives a restart.** The stock keep list holds none of
+`boot-command`, `recovery-boot-mode`, `upgrade-retry`, `auto-boot-once` or
+`panicmedic-*`, while iBoot's own NVRAM table reads all of them (27.2 RELEASE).
+With the patch they survive as on an iPhone, so a guest could in principle keep
+restarting into recovery or count panics towards panicmedic. Checked on a
+`minimal` iPhone17,3 iOS 26.5 (23F77) guest on the recommended cloudOS 26.4
+beta (23E5207q) with 4096 MB:
+- The guest was panicked four times in a row, each time by writing `udf #0`
+  at a halted vCPU's PC through the kernel gdb stub ("Undefined kernel
+  instruction"), then stopped and started again.
+- Every boot came back normally, with Developer Mode still on.
+- Afterwards `nvram.bin` held the variables iOS writes for itself (`fm-*`,
+  `StartupMute`, `SetupCountryOverride`, `boot-breadcrumbs`, `auto-boot=true`)
+  but no `panicmedic-*` value, no panic info and no `recovery-boot-mode`. A
+  panicked guest halts in the debugger and is restarted by the host, and the
+  kernel writes no panic record to NVRAM there, so panicmedic has nothing to
+  count.
+
+Not reproduced: a guest that stops in recovery mode because of a kept variable.
+vphoned cannot run `nvram`, and the guest's NVRAM can only be changed from
+inside it, so there is no host-side way to clear one variable. Two ways back:
+- A machine snapshot holds `nvram.bin` with the disk image and `SEPStorage`, so
+  `vphone-cli vm snapshot revert <vm> <name>` on the stopped machine also
+  returns NVRAM to that moment.
+- With no snapshot, take the patch out and restore (not tried here):
+  `vphone-cli fw set-patches <vm> --block llb-exp-nvram_scrub_bypass`, then
+  `vphone-cli fw patch <vm>`, `vphone-cli vm launch <vm> --dfu` and
+  `vphone-cli restore <vm>`. The LLB then runs the stock scrub again.
+  (`vphone-cli vm create` has no `--block`; Launchpad's `vm create` has one.)
+
+**Watch.** A `watchos` Apple Watch Series 11 (Watch7,18) guest with watchOS
+26.4 (23T240) on cloudOS 26.4 (23E244), 4096 MB, with the patch:
+- After the first restart the Developer Mode request was still there:
+  `AMFI: armed security boot mode: 2`, then `AMFI: delaying developer mode
+  latching...` on the next boot.
+- The variables watchOS writes for itself (`SetupCountryOverride`,
+  `lca_wifi_country_override`) were kept across both restarts, the second a
+  cold stop and start, and both boots came up with no panic.
+- Unpaired, the watch boots into its pairing screen (setup cannot be skipped
+  there), and no PreBoard confirmation appeared. The second boot's AMFI
+  consumed the request (`AMFI: finished: 0 1`), so Developer Mode stayed off.
+- Paired with a virtual iPhone (iOS 27.2), Settings › Privacy & Security ›
+  Developer Mode › Restart armed the request (`AMFI: armed security boot mode:
+  2`), the next boot delayed latching (`AMFI: delaying developer mode
+  latching...`), and confirming turned Developer Mode on. It was still on after
+  a cold stop and start (`AMFI: finished: 1 1`), with no panic.
+- A paired watch built without the patch lost the request at the restart: AMFI
+  armed it, and the next boot went straight to `AMFI: finished: 0 1`.
+
+**iPad.** A `minimal` iPad mini (A17 Pro, iPad16,1) with iPadOS 26.6.2 (23G90)
+on the cloudOS 26.4 beta, 6144 MB, went through the same steps:
+- the Developer Mode request survived the restart (`AMFI: delaying developer
+  mode latching...`);
+- PreBoard asked, and Enable turned Developer Mode on;
+- `devicectl manage pair` worked, the Developer disk image was usable, and
+  `device process launch com.apple.Preferences` launched Settings;
+- Developer Mode was still on after another restart, with no panic.
+
+PreBoard draws its text in a narrow column on the iPad; it still works.
+iPadOS 27.0.1 (24A446), the catalog's default for that iPad, does not get
+through a `minimal` restore here, with or without this work's patches. With
+them, the first boot panics on `APFSX: could not validate root hash` (a
+root_hash mismatch). With `llb-exp-nvram_scrub_bypass`,
+`devicetree-exp-syscfg_placeholders` and `filesystem-exp-internal_release_type`
+all blocked, restore already stops at "failed to seal system volume". So the
+failure is not caused by these patches. It is the iOS 27 seal-time mismatch,
+and past it the 26.4 kernel, described in the `minimal` notes ("The cloudOS
+restore ramdisk, not the iOS version, decides"). `fw prepare` now refuses that
+pairing, and there is no cloudOS 27.0 to name instead.
+
+## Answers for vphone600's syscfg placeholders (2026-11-14)
+
+**Symptom.** A `minimal` guest with Developer Mode pairs with Xcode, and a second
+later panics: CoreDevice mounts the personalized Developer disk image
+(`Xcode_iOS_Cryptex_DDI`), cryptexd loads its trust cache, and launchd kills init
+with `jetsam property category (Daemon) is not initialized`. Every reconnect of
+the paired host repeats it.
+
+**Cause.** launchd names its jetsam properties file after the
+`hw.jetsam_properties_product_type` sysctl:
+`/System/Library/LaunchDaemons/com.apple.jetsamproperties.<type><suffix>.plist`,
+with suffix `.darwin` when `os_variant_is_darwinos()`. With the sysctl unset it
+loads no file (`sysctl hw.jetsam_properties_product_type was not set`), no
+category is created, and the first overlay that names one, the DDI's
+`/Library/JetsamProperties/com.apple.jetsamproperties.DDI.plist` with its
+`Daemon` overrides for `dtappserviced` and the rest, hits the guard.
+
+The kernel takes the sysctl from `/product/jetsam-properties-product-type`.
+Apple's vphone600 tree (cloudOS 26.1 to the 26.4 beta) has it as the
+placeholder `syscfg/jppt`, like 64 other properties, and keeps the answers for
+its one variant in `/product/vphone600-gestalt-variants/d47vm2025vre-variant`
+(`compatible = gestalt-variant-list`): `tag-jppt = "D47"`, `tag-kmtp = 3376`,
+`tag-ketp = 6144`, `tag-prde = "iPhone 16 Research Device"` and so on. The
+research board conversion reproduces both. A VM's syscfg has none of those keys,
+so the boot chain drops every placeholder: a guest RAM image of a 27.2 guest
+(dm-272) shows the flat tree the kernel booted with, whose `/product` has no
+`jetsam-properties-product-type` and whose `/defaults` has no
+`kern.max_task_pmem` or `kern.entitled_max_task_pmem`, while the variant beside
+them still holds every tag. MobileGestalt answers from the tags (which is why
+the guest still reports iPhone17,3), the kernel does not. With the type set to
+`D47`, launchd loads the iPhone image's own
+`com.apple.jetsamproperties.D47.plist`, which defines `Daemon` and the eleven
+other categories.
+
+The cloudOS 26.4 beta also ships `com.apple.jetsamproperties.VPHONE600.darwin.plist`
+(cloudOS 26.5 and 27.2 do not): VRESEARCH101's file plus 290 iOS services and a
+few raised limits. It is what a darwinOS userland on that board reads; an iOS
+userland on Apple's variant reads D47's.
+
+**Patch.** `devicetree-exp-syscfg_placeholders`
+(`DeviceTreePatcher.resolveSyscfgPlaceholders`) runs after every other device
+tree edit, on an iPhone or iPad guest, on the tree it boots: the installed
+`DeviceTree.vphone600ap.guest.im4p` of a guest that presents its board (and of
+an XS Max prepared with `devicetree-exp-board_target_type`, below), or the
+shared tree of one that does not. The restore tree keeps its
+placeholders. Every property still flagged as a placeholder (0x8000) whose
+`syscfg/<key>` has an answer takes it, with flags 0. Two sources:
+
+- `jppt`, `kmtp` and `ketp` describe the guest's own board, whose OS has to
+  ship the jetsam file the type names. They come from the board's tree
+  (`DeviceTree.<board>.im4p`): its `jetsam-properties-product-type` if it has
+  one, else its `target-type`, and its `/defaults` limits. Real boards carry no
+  `jetsam-properties-product-type` (D47AP 27.2 and D331pAP 18.6 checked; launchd
+  then uses the target type), and D47AP's limits (3376 and 6144) are the
+  variant's. Without the board's tree (an XS Max with a shared tree),
+  `jppt` is the target type `deviceClass` names (`d331pap` -> `D331p`) and the
+  limits stay placeholders.
+- Every other key takes the variant's `tag-<key>`, found by the list's
+  `compatible` (the `d47-gestalt-variants` rename does not hide it), exactly one
+  variant, and only when its `tag-tprt` is the guest's product type. Those are
+  Apple's answers for a virtual D47; another iPhone or an iPad has its own,
+  which the board edits copy.
+
+On the converted 27.2 tree that is 42 properties for an iPhone17,3: 39 under
+`/product` and `/product/maps`, `/buttons/home-button-type` and the two
+`/defaults` memory limits. Left for the boot chain: placeholders without a tag
+(serial, model and regulatory numbers, the enclosure colours under `/chosen`,
+`BMac`, `gsrp`) and `function-button_ringeren`, whose `tag-rgen` is empty.
+
+On in `minimal`. In `manualOnlyPatches`, so `standard`, which patches launchd's
+guard instead, keeps the tree it had, and `experimental`, which takes every
+manual patch, gets it. `DeviceTreeResearchBoardTests` checks the fixture tree
+(the iPhone17,3, an iPhone XS Max without its board tree, an SE 3 board tree, a
+board with its own jetsam type, restore trees and watches) and, when an IPSW in
+`ipsws/` carries Apple's vphone600 tree, that exactly the 23 untagged syscfg
+keys stay, that the other 42 properties hold their tag's bytes and nothing else
+changes.
+
+**iOS 18 reads the target type.** iOS 18.6's launchd names the file after
+`hw.targettype` ("sysctl hw.targettype was not set", in `/sbin/launchd` of
+22G86), not the jetsam product type. The kernel takes `hw.targettype` from the
+root `target-type`. An iPhone XS Max guest boots vphone600's tree, whose root
+`target-type` is `VPHONE600`, and 18.6 ships no
+`com.apple.jetsamproperties.VPHONE600.plist` (only D321, D331 and D331p). So on
+18.6 `jppt = D331p` alone does not help: launchd still kills init when the DDI
+mounts. A guest that presents its board already takes the board's
+`target-type` (`copiedRootProperties`).
+
+**Patch: `devicetree-exp-board_target_type`** gives the XS Max the same:
+`DeviceTreePatcher.presentBoardTargetType` sets the root `target-type` of its
+installed tree to its board's (`D331p` from `DeviceTree.d331pap.im4p`, or the
+board name without it). Only that tree can carry it: `restored_external` and
+iBoot's restore mode check the restore tree's root `target-type` against the
+manifest, which is why an earlier attempt to change it at `fw patch` broke
+restore (`CustomFirmwarePostRestoreDeviceTree`). So `fw prepare`
+(`FirmwareManifest.generate(boardTargetType:)`) splits off
+`DeviceTree.vphone600ap.guest.im4p` for the XS Max too when the patch is
+selected, as it always does for a board-presenting guest. Restore only
+personalizes that tree and writes it to Preboot, and `fw patch` patches it with
+the `.installed` role. A board-presenting guest, the restore tree, and a tree
+whose `target-type` is no longer `VPHONE600` are left alone. The last case keeps
+`preboot-exp-devicetree_identity`'s D47 rewrite. With the board tree at hand in
+`fw patch`, the syscfg patch above also takes D331p's `/defaults` limits (2098
+and 2348).
+
+Like the syscfg patch, it is on in `minimal` and `experimental` and off in
+`standard`, which patches launchd's guard and keeps one tree for the XS Max.
+Selecting it on a VM already prepared without it changes nothing until the next
+`fw prepare`: there is no installed tree to patch.
+`DeviceTreeResearchBoardTests` checks the installed tree with and without the
+board's tree, and that shared and restore trees, board-presenting guests, a D47
+identity and a closed gate keep their type. `FirmwareManifestSelectionTests`
+checks that the split happens only with the flag and leaves `RestoreDeviceTree`
+on vphone600's file.
+
+**Validation (2026-11-14, iPhone17,3 27.2 on cloudOS 27.2, `minimal`).** Each
+guest was paired with `devicectl manage pair`, which mounts the DDI at once.
+
+| Guest | Jetsam guard | This patch | Result |
+| --- | --- | --- | --- |
+| Developer Mode box (trusted darwinOS) | off | off | launchd kills init on every reconnect |
+| Developer Mode box (trusted darwinOS) | off | on | stays up; D47 limits enforced (a JetsamEvent killed `iconservicesagent` at its per-process limit); DDI daemons refused under Restricted Execution Mode |
+| Userspace debugging, no trusted darwinOS | off | on | stays up; `dtappserviced` and `dtdeviceinfod` run; `devicectl device info details` reports Developer Mode enabled, `device info processes` lists 495 processes, `device process launch com.apple.Preferences` launches it |
+
+No `panic(` in any of the patched guests' boot logs. The Developer Mode box
+was a trusted darwinOS experiment, since dropped (`Firmware/trusted_darwinos_cryptexes.md`,
+"Developer Mode"); the jetsam result does not depend on the environment.
+
+Again with the reworked patch (bundle 2.17.1-local.bd93556f, `devicectl manage
+pair`, then `device info details`, `device info processes` and `device process
+launch com.apple.Preferences`; launchd's jetsam guard off throughout):
+
+| Guest | Boxes | Patch writes | Result |
+| --- | --- | --- | --- |
+| iPhone17,3 26.5 (23F77) / cloudOS 26.5 (23F75), research board converted | Userspace debugging | `jppt` D47, `kmtp` 3376, `ketp` 6144 from D47's tree | DDI mounted, no panic; `dtappserviced` runs; processes listed; Settings launched |
+| iPhone17,3 26.5 (23F77) / cloudOS 26.4 beta (23E5207q), Apple's vphone600 tree | Userspace debugging | the same | DDI mounted, no panic; 359 processes listed; Settings launched |
+| iPhone17,3 26.5 (23F77) / cloudOS 26.5 (23F75) | Developer Mode | the same | Developer Mode on; CoreDevice: "The developer disk image could not be mounted on this device", nothing mounted |
+| iPhone11,6 18.6 (22G86) / cloudOS 18.6 (22G86) | Developer Mode | `jppt` D331p from the board name | Developer Mode on; the same mount error |
+| iPhone11,6 18.6 (22G86) / cloudOS 18.6 (22G86) | Userspace debugging | `jppt` D331p from the board name | DDI mounted, then the guest stopped answering: launchd's "jetsam property category (Daemon) is not initialized" in a RAM image, vCPUs halted in the debugger cross-call, no panic text (see "iOS 18 reads the target type") |
+
+The Developer Mode box's mount error on 26.5 and 18.6 comes before any jetsam
+step; on 27.2 the same box mounts the DDI. In trusted darwinOS, MobileStorageMounter
+on iOS 18 and 26 refuses to load the DDI's trust cache, because that invalidates
+the system's attestation, unless the boot-args set
+`allow_msm_to_invalidate_attestations=1`.
+
+With `devicetree-exp-board_target_type` (bundle 2.17.1-local.227b6d94,
+iPhone11,6 18.6 (22G86) / cloudOS 18.6 (22G86), `minimal` with Userspace
+debugging, launchd's jetsam guard off): `fw prepare` logged
+`iPhone11,6: installed DeviceTree -> Firmware/all_flash/DeviceTree.vphone600ap.guest.im4p`,
+`fw patch` logged `/target-type VPHONE600 → D331p from iPhone11,6's device
+tree`, and restore and the first boot went through. After `devicectl manage
+pair`, CoreDevice reported the cryptex DDI usable, `dtdeviceinfod` and
+`dtappserviced` ran, `device info processes` listed 433 processes, and the boot
+log has no `panic(`. `device process launch com.apple.Preferences` was refused
+with "Device setup is not yet complete", since the guest was still in Setup
+Assistant.
+
+**Side effect: jetsam limits.** With `devicetree-exp-syscfg_placeholders` the
+board's jetsam properties load, and their per-process limits apply. On a
+`minimal` iPhone17,3 iOS 26.5 (23F77) guest on cloudOS 26.4 beta (23E5207q)
+with 4096 MB, 492 of 494 processes had a limit:
+- vphoned's main process 3376 MB, and its second, small process 6 MB (using
+  1.5 MB); SpringBoard 550 MB; small daemons 4–6 MB, each using about half.
+- Twelve apps were opened one after another (Safari, Maps, Photos, Camera,
+  Notes, App Store, Weather, News, Calendar, Music, Settings, Health). No
+  `JetsamEvent` report was written, and vphoned kept the same two processes.
+- Only one process was above 80% of its limit: SystemVoiceAssistant, at
+  4.9 of 6 MB.
+
+## vphoned native accessibility element and settings files (2026-11-26)
+
+`VPhoneDaemon/Native/` and `Daemon/` are synchronized folders in the Xcode
+project, so the new files are picked up without a project file edit. No guest
+binary, patch or entitlement changes: the files build into vphoned.
+
+`vphoned_ax_element.m` and `vphoned_ax_settings.m` back the `ui.element.*`
+and `accessibility.get`/`accessibility.set` methods. `vphoned_icli_ax.m`
+wraps IcliKit's `icli_ax_elements_json` and `icli_ax_element_at_json` so the
+daemon can read SpringBoard's accessibility elements at the Home Screen, where
+IcliKit's own helper needs a verified frontmost app. The methods are
+documented in `Research/vphoned_http_api.md`, "Element actions and
+accessibility settings".
+
+## Bluetooth HCI transport (2026-11-24)
+
+Default-off. With it allowed, bluetoothd constructs chipset 0 instead of 6000
+in a virtual machine, so its BTVirtual transports are created without a
+chipset callback table, and a shim loaded by SystemHook installs its own
+callbacks that carry H4 over the UNIX socket `/private/var/mobile/vphone-bthci.sock` to the host through vphoned. See
+`Research/Guest/bluetooth_hci_transport.md`.
+
+| Patch | Target | Change |
+| --- | --- | --- |
+| `system-bluetoothd-exp-hci_transport` | `/usr/sbin/bluetoothd` | The `mov w1, #0x1770` before the chipset constructor call becomes `mov w1, #0` (24A446: file offset `0x50a1a4`, `01ee8252` to `01008052`) |
+
+## AppleFSCompression LZ4 decmpfs fallback on 26.x / 18.x kernels (2026-12-08)
+
+`dyld-cfw-afsc_lz4_fallback` (`DyldSharedCacheAFSCLZ4FallbackPatcher`, verb
+`cfw patch-afsc-lz4-fallback`) makes APFS transparent compression requested as
+iOS 27's new LZ4 decmpfs types readable on 26.x and 18.x kernels. It is on in
+`standard`, not boot-essential, gated to `iOSBase >= 27.0` with `cloudOS` 26.x
+or 18.x, and blocked in the Apple TV, HomeView, HomePod and visionOS presets.
+
+**Symptom.** On an iOS 27.0.1 (24A446) guest booted over the cloudOS 26.4
+(23E5207q) kernel, every newly saved SplashBoard application snapshot fails to
+open with `EIO`, even as root and with no tweaks loaded: multitasking app
+switcher cards render blank, and any reader opening files under
+`SplashBoard/Snapshots` gets `EIO`. Files written uncompressed or with decmpfs
+types 4 or 9 on the same volume read back normally.
+
+**Cause.** iOS 27 adds two LZ4 (`COMPRESSION_LZ4 = 0x100`, internal scheme
+`0x6ff`) transparent-compression types to `AppleFSCompression` (`ChunkCompression.cpp`
+table at `0x253df559c` in 24A446) and `AppleFSCompressionTypeZlib.kext`
+(182.40.4): type 15 (`0x0f`, single-chunk inline in the `com.apple.decmpfs`
+xattr, chunking `0x10000`) and type 16 (`0x10`, 64 KiB chunks in
+`com.apple.ResourceFork`, chunking `0x30000`). In 24A446, SplashBoard's
+`-[XBApplicationSnapshotManifestImpl _imageAccessQueue_saveData:forSnapshot:]`
+(`0x2ac1ebb80`, imported by `SpringBoard`, `CoverSheet` and
+`/usr/libexec/splashboardd`) checks `VolumeSupportsCompression(path)` — which
+tests only `VOL_CAP_FMT_DECMPFS_COMPRESSION` and never probes the kernel for
+per-type handlers — and calls `CreateStreamCompressorQueueWithOptions` with
+`kAFSCCompressionTypes = @16` and `kAFSCCompressionSystemRulesKey = @[]`.
+Passing an empty `SystemCompressionRules` array overrides the bundle's
+`SystemCompressionRules.plist`, so editing that plist does not prevent type 16
+writes.
+
+On cloudOS 26.4 (23E5207q), `AppleFSCompressionTypeZlib.kext` (174.100.2,
+registration table at `0x156e0`, `cmp x23, #0xa`) registers only 10 decmpfs
+types: `3, 4, 7, 8, 9, 10, 11, 12, 13, 14`. When a process opens a `UF_COMPRESSED`
+file whose `com.apple.decmpfs` header names type 15 or 16, XNU's
+`decmpfs_validate_compressed_file` (`bsd/kern/decmpfs.c:719-721`) finds no
+registered `fetch` callback for that type and returns `EIO`. By contrast, the
+cloudOS 27.2 (24B119) mixed kernelcache ships `AppleFSCompressionTypeZlib.kext`
+182.40.4 (`0x195f0`, `cmp x24, #0xc`), which registers types 15 and 16 natively
+and needs no userland fallback.
+
+**Reveal and rewrite.** In `AppleFSCompression`'s exported
+`_CreateStreamCompressorQueueWithOptions` (`0x253def19c..0x253def944` in 24A446;
+`0x2615d2980..0x2615d3120` in 26B131, where the `CompressionTypes` parser sits
+past the early-return `retab`, so disassembly runs to the next symbol in the
+image capped at `0x2000` bytes), caller-supplied `CompressionTypes` values first
+pass `get_compression_info` (`1 <= type <= 16`; only `{3, 4, 7..16}` succeed).
+Odd single-chunk types (`{3, 7, 9, 11, 13, 15}`) are promoted by `+ 1` into
+`queue->type` (`{4, 8, 10, 12, 14, 16}`) and reach `checkZero`, while even
+multi-chunk types branch via `b.ne` to `evenStore`:
+
+|Patch|Component|Change|
+|---|---|---|
+|`dyld-cfw-afsc_lz4_fallback`|dyld shared cache (`AppleFSCompression`)|Two 4-byte sites in `_CreateStreamCompressorQueueWithOptions`, discovered strictly from Capstone-decoded operands (`ldr wR, [xQueue, #type]; cbnz wR, done` followed contiguously by the `mov wD, #8; str wD, [xQueue, #type]; add x1, ...; add x2, ...; mov w0, #8; [mov w3, #1]; bl get_compression_info; ldr wS, [xQueue, #scheme]` default-type-8 block, paired with the unique `b.ne`-targeted `str wR, [xQueue, #type]; cbz wR, fallbackType8; b done` multi-chunk block). Site 1 (`0x253def8a0` in 24A446) rewrites `cbnz wR, done` (`0x350000e8`) to `cbnz wR, site2` (`0x35000228`); site 2 (`0x253def8e4` in 24A446) replaces the dead `cbz wR, fallbackType8` (`0x34fffe08`) with `tbnz wR, #4, fallbackType8` (`0x3727fe08`). Among valid multi-chunk types `{4, 8, 10, 12, 14, 16}`, bit 4 (`0x10`) is 1 iff `wR == 16` (from `@16` or promoted `@15`), routing both LZ4 types cleanly into `AppleFSCompression`'s own default type 8 (LZVN resource fork, or `8 - 1 = 7` LZVN inline xattr when `<= 3802` B) while leaving `wR == 0` and `{3, 4, 7..14}` untouched.|
+
+**Validation.** `DyldSharedCacheAFSCLZ4FallbackTests` verifies discovery,
+encoding, idempotency and lookalike/half-patch rejection against frozen slices
+from both 24A446 (iOS 27.0.1, 3-argument `get_compression_info`) and 26B131
+(27.2 codebase, 4-argument `get_compression_info`); `FirmwarePatchSetCatalogTests`
+and `FirmwareGuestPatchResolutionTests` verify version gating, opt-out reversal
+and non-iOS preset exclusions; and `VPhone` bundle build/admission passes. On an
+APFS clone of the 80-file iOS 27.0.1 (24A446, iPad16,1/16,2) shared cache,
+`vphone-cli cfw patch-afsc-lz4-fallback` matches the unique pair at `0x253def8a0`
+and `0x253def8e4`, updates only `dyld_shared_cache_arm64e.48` (re-attesting code
+signature slot 3707, `233f1a76.. -> f0e38e9f..`), treats a repeat run as an
+idempotent no-op, and restores all 80 cache files byte-identically through
+`cfw patch-dsc-revert`. On a live `iPad16,1` iPadOS 27.0.1 (24A446) guest over
+cloudOS 26.4 (23E5207q) updated via `cfw update-environment`, newly written
+SplashBoard snapshots under `/var/mobile/Library/SplashBoard/Snapshots/` carry
+`UF_COMPRESSED` (`0x20`) with `com.apple.decmpfs` `compression_type == 8` (LZVN
+resource fork; e.g. 3,391,496 B compressed to 233,294 B, and downscaled
+327,688 B compressed to 45,721 B), open and read cleanly end-to-end with
+`errno == 0`, and render visible multitasking switcher cards, whereas pre-patch
+snapshots on the same volume (`compression_type == 16`) still return `EIO` until
+overwritten or removed. Earlier userlands do not need this patch: iOS ≤ 18
+SplashBoard writes uncompressed files and calls `APFSIOC_MARK_PURGEABLE`
+(`0xc0084a44`), and pre-27 `AppleFSCompression` (`get_compression_info` capped
+at `1..14`) matches the 10-type `AppleFSCompressionTypeZlib.kext` table shipped
+in 18.6 and 26.1–26.6 kernels.

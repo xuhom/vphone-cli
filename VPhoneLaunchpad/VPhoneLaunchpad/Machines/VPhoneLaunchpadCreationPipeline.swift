@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
 import Observation
+import os
+import VPhoneCoreKit
 
 /// `vm create`, one command at a time.
 ///
@@ -10,8 +12,8 @@ import Observation
 /// that needs it: `cfw install`, run by the helper (or, for the Minimal preset,
 /// which customises the system before the restore, `fw patch`). The waits mirror
 /// VPhoneVirtualMachineCreator: the device identity file, 90 recovery probes,
-/// up to 30 seconds for the post-restore panic, 5 seconds before CFW, and up
-/// to 300 seconds for vphoned to answer on first boot.
+/// up to 30 seconds for the post-restore panic, 5 seconds before CFW, and a
+/// fixed number of poll attempts for vphoned to answer on first boot.
 ///
 /// By default the machine is cloned from a template (`VPhoneLaunchpadCreationPlan`
 /// lists the steps). A template that is missing is built first in a
@@ -59,10 +61,14 @@ final class VPhoneLaunchpadCreationPipeline {
         /// of its own.
         var usesTemplate = true
         var slimming = VPhoneLaunchpadSlimming()
-        /// The ipsw a 2.12.0 bundle stages the kernelcache mix with (`fw
-        /// kernelcache --ipsw`), whose link the helper runs as root. A 2.12.1
-        /// bundle extracts natively and ignores it; nil passes none.
-        var kernelcacheIPSW: String?
+        /// The Irisin bootstrap and its first packages, installed in the
+        /// machine after its first boot. Already resolved against the preset
+        /// and the device (``VPhoneLaunchpadBootstrapChoice/resolved(presetAllows:device:)``).
+        var installsBootstrap = false
+        var installsBootstrapPackages = false
+        /// The Irisin layout, as the device allows it
+        /// (``VPhoneLaunchpadBootstrapChoice/layout(device:)``).
+        var bootstrapLayout = "roothide"
 
         var machine: VPhoneLaunchpadMachinePath {
             VPhoneLaunchpadMachinePath(libraryRoot: libraryRoot, name: name)
@@ -140,6 +146,8 @@ final class VPhoneLaunchpadCreationPipeline {
             buildName: options.usesTemplate ? VPhoneLaunchpadCreationPlan.newBuildName() : nil,
             slimming: options.slimming,
             appliesGuestPatches: options.usesTemplate && options.patchOverrides.hasGuestOverrides,
+            installsBootstrap: options.installsBootstrap,
+            installsBootstrapPackages: options.installsBootstrapPackages,
         )
         self.bundles = bundles
         self.helper = helper
@@ -167,7 +175,7 @@ final class VPhoneLaunchpadCreationPipeline {
     }
 
     var isFinished: Bool {
-        statuses[.firstBoot] == .passed
+        statuses[steps.last ?? .firstBoot] == .passed
     }
 
     func status(_ step: Step) -> VPhoneLaunchpadStatus {
@@ -217,6 +225,9 @@ final class VPhoneLaunchpadCreationPipeline {
         case .applyGuestPatches: VPhoneLaunchpadTemplateCommands.setPatches(name, options.patchOverrides, includingGuest: true)
             .joined(separator: " ") + "; cfw update-environment \(name)"
         case .firstBoot: "vm launch \(name)"
+        // vphoned RPCs through the running machine's vphone.sock, which no
+        // `vphone-cli` verb wraps; the row shows no command for them.
+        case .installBootstrap, .installBootstrapPackages: ""
         }
     }
 
@@ -272,6 +283,12 @@ final class VPhoneLaunchpadCreationPipeline {
                 try Task.checkCancellation()
                 statuses[step] = .passed
                 durations[step] = Date().timeIntervalSince(began)
+                // The machine is usable from here; the tree is no longer the
+                // way back to a failed boot, and a bootstrap step that fails
+                // should not keep it.
+                if step == .firstBoot, !options.keepArtifacts, !plan.usesTemplate {
+                    await removeRestoreFiles()
+                }
             } catch {
                 statuses[step] = .failed
                 durations[step] = Date().timeIntervalSince(began)
@@ -290,9 +307,6 @@ final class VPhoneLaunchpadCreationPipeline {
             }
             // Read after the step: Find Template decides what follows.
             next = plan.step(after: step)
-        }
-        if !options.keepArtifacts, !plan.usesTemplate {
-            await removeRestoreFiles()
         }
         append("● \(options.name) is ready.")
     }
@@ -461,9 +475,8 @@ final class VPhoneLaunchpadCreationPipeline {
             // decides whether a mix is needed and says "[=] … needs no mix"
             // otherwise, so it runs for every machine. It stages and links the
             // mix as the user, with the kmutil the base names. A 2.17 bundle only
-            // stages it ("[+] Staged.") and the helper links it as root; the ipsw
-            // is only passed on for a 2.12.0 bundle.
-            let kernelcache = ["fw", "kernelcache", name] + (options.kernelcacheIPSW.map { ["--ipsw", $0] } ?? []) + library
+            // stages it ("[+] Staged.") and the helper links it as root.
+            let kernelcache = ["fw", "kernelcache", name] + library
             if try await run(kernelcache, onLine: tee).lines.contains(where: { $0.hasPrefix("[+] Staged.") }) {
                 let status = try await helper.linkKernelcache(
                     bundleVersion: version,
@@ -623,7 +636,138 @@ final class VPhoneLaunchpadCreationPipeline {
 
         case .firstBoot:
             try await firstBoot()
+
+        case .installBootstrap:
+            append("$ vphoned bootstrap.install (\(options.bootstrapLayout))")
+            append(try await runBootstrap("bootstrap.install", layout: options.bootstrapLayout, within: 900))
+
+        case .installBootstrapPackages:
+            append("$ vphoned bootstrap.packages")
+            append(try await runBootstrap("bootstrap.packages", layout: nil, within: 1800))
         }
+    }
+
+    // MARK: - Bootstrap
+
+    /// vphoned's `bootstrap.install` or `bootstrap.packages` on the machine
+    /// left running by First boot, as `vm create --bootstrap` runs them.
+    /// Returns the line to log.
+    private func runBootstrap(_ method: String, layout: String?, within seconds: Int) async throws -> String {
+        let socketPath = machine.url.appendingPathComponent("vphone.sock").path
+        let name = options.name
+        // The machine First boot left running. Nil when Launchpad did not
+        // start it, which leaves the panic check alone to notice a dead guest.
+        let child = library?.launchedProcess(machine)
+        let machine = machine
+        let library = library
+        let stopped: @Sendable () -> Bool = {
+            child?.isRunning == false
+                || DispatchQueue.main.sync { MainActor.assumeIsolated { library?.panicked.contains(machine) == true } }
+        }
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            // The call blocks for minutes and polls with Thread.sleep, so it
+            // gets its own thread rather than one of the cooperative pool's.
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, any Error>) in
+                Thread.detachNewThread {
+                    do {
+                        continuation.resume(returning: try Self.bootstrap(
+                            method, layout: layout, machine: name, socketPath: socketPath, within: seconds,
+                            cancelled: { cancelled.withLock { $0 } }, stopped: stopped,
+                        ))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    /// vphoned's error code for a second `bootstrap.install`
+    /// (`GuestIrisinInstaller.alreadyInstalledCode`). An older guest sends only
+    /// the message.
+    nonisolated private static let alreadyInstalledCode = "bootstrap_already_installed"
+
+    /// One bootstrap call. The VM gives up relaying a request after 180 s while
+    /// the guest carries on, so a lost reply is followed by `bootstrap.status`
+    /// until a status for this call ends. A retried step finds the install
+    /// already done, which vphoned refuses and this reads as a pass.
+    nonisolated private static func bootstrap(
+        _ method: String,
+        layout: String?,
+        machine: String,
+        socketPath: String,
+        within seconds: Int,
+        cancelled: @Sendable () -> Bool,
+        stopped: @Sendable () -> Bool,
+    ) throws -> String {
+        // A step is retried on its own, by which time the machine First boot
+        // left running may have been stopped.
+        guard VPhoneControlSocket.ping(socketPath: socketPath) else {
+            throw VPhoneLaunchpadError(String(localized: "vphoned does not answer on \(machine). Start the machine, then retry this step."))
+        }
+        let params: [String: Any] = layout.map { ["layout": $0] } ?? [:]
+        // `bootstrap.status` reports both calls; only the packages one names
+        // the packages.
+        let isPackages = method == "bootstrap.packages"
+        do {
+            return summary(try VPhoneControlSocket.rpc(method, params: params, socketPath: socketPath, timeout: seconds))
+        } catch let error as VPhoneGuestCallError where error.kind == .refused {
+            guard error.code == Self.alreadyInstalledCode
+                || error.message.hasPrefix("Irisin bootstrap already completed")
+            else {
+                // irisin-cli's Bootstrap Install is for a first installation,
+                // so it also refuses a guest that already has the packages and
+                // one left half-installed; both are undone by uninstalling.
+                throw VPhoneLaunchpadError(isPackages
+                    ? String(localized: "The guest refused to install the bootstrap packages. Uninstall the bootstrap and install it again; Bootstrap Install only works on a guest that has none of them.")
+                    : String(localized: "The guest refused to install the bootstrap."),
+                    detail: error.message)
+            }
+            return "the bootstrap is already installed"
+        } catch {
+            // No reply within the relay timeout; the guest carries on.
+        }
+        let deadline = Date().addingTimeInterval(TimeInterval(seconds))
+        while Date() < deadline {
+            if cancelled() {
+                throw CancellationError()
+            }
+            if stopped() {
+                throw VPhoneLaunchpadError(String(localized: "\(machine) stopped while the bootstrap was installing."))
+            }
+            if let status = try? VPhoneControlSocket.rpc("bootstrap.status", params: [:], socketPath: socketPath, timeout: 10),
+               (status["packages"] != nil) == isPackages
+            {
+                switch status["phase"] as? String {
+                case "completed":
+                    return summary(status)
+                case "failed":
+                    throw VPhoneLaunchpadError(
+                        String(localized: "The bootstrap installation failed in the guest."),
+                        detail: status["message"] as? String,
+                    )
+                default:
+                    break
+                }
+            }
+            Thread.sleep(forTimeInterval: 2)
+        }
+        throw VPhoneLaunchpadError(String(localized: "The bootstrap installation did not finish in time."))
+    }
+
+    /// The log line for a finished `bootstrap.install` or `bootstrap.packages`.
+    nonisolated private static func summary(_ result: [String: Any]) -> String {
+        if let packages = result["packages"] as? [String] {
+            if let skipped = result["skipped"] as? String {
+                return "no packages installed: \(skipped)"
+            }
+            return "installed \(packages.joined(separator: ", ")) with Bootstrap Install"
+        }
+        let warning = (result["service_start_warning"] as? String).map { " (\($0))" } ?? ""
+        return "Irisin \(result["version"] as? String ?? "") installed in \(result["jbroot"] as? String ?? "")" + warning
     }
 
     // MARK: - Template steps
@@ -755,22 +899,27 @@ final class VPhoneLaunchpadCreationPipeline {
             throw VPhoneLaunchpadError(String(localized: "\(name) could not be started."))
         }
         let socket = machine.url.appendingPathComponent("vphone.sock").path
-        append("waiting up to 300s for vphoned")
-        for _ in 0 ..< 300 {
-            try Task.checkCancellation()
-            if library.panicked.contains(machine) {
-                throw VPhoneLaunchpadError(String(localized: "The machine had a kernel panic during first boot."), detail: String(localized: "See the machine's console."))
-            }
-            guard child.isRunning else {
-                throw VPhoneLaunchpadError(String(localized: "The machine stopped before first boot finished."))
-            }
-            if await Task.detached(operation: { Self.ping(socketPath: socket) }).value {
-                append("vphoned answered")
-                return
-            }
-            try await Task.sleep(for: .seconds(1))
+        append("waiting for vphoned")
+        let machine = machine
+        let outcome = await Self.waitForGuest(
+            socketPath: socket,
+            budget: .attempts(300),
+            pollInterval: 1,
+            panicked: { DispatchQueue.main.sync { MainActor.assumeIsolated { library.panicked.contains(machine) } } },
+            exited: { !child.isRunning },
+        )
+        switch outcome {
+        case .answered:
+            append("vphoned answered")
+        case .cancelled:
+            throw CancellationError()
+        case .panicked:
+            throw VPhoneLaunchpadError(String(localized: "The machine had a kernel panic during first boot."), detail: String(localized: "See the machine's console."))
+        case .exited:
+            throw VPhoneLaunchpadError(String(localized: "The machine stopped before first boot finished."))
+        case .timedOut:
+            throw VPhoneLaunchpadError(String(localized: "The machine did not finish starting; vphoned did not answer. See the machine's console log."))
         }
-        throw VPhoneLaunchpadError(String(localized: "The machine did not finish starting within 5 minutes."))
     }
 
     private func requireDFURunning() throws {
@@ -815,59 +964,37 @@ final class VPhoneLaunchpadCreationPipeline {
         return String(cString: resolved)
     }
 
-    /// The probe `vm create` uses: a ping over vphone.sock that vphoned
-    /// answers with `"ok": true`.
-    nonisolated static func ping(socketPath: String) -> Bool {
-        let path = socketPath.utf8CString
-        var address = sockaddr_un()
-        guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else {
-            return false
-        }
-        address.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutablePointer(to: &address.sun_path) { pointer in
-            pointer.withMemoryRebound(to: CChar.self, capacity: path.count) { destination in
-                for (index, byte) in path.enumerated() {
-                    destination[index] = byte
+    /// Runs the kit's guest wait on a dedicated thread. `panicked` reads main-actor
+    /// state through `DispatchQueue.main.sync`; cancelling the calling task stops
+    /// the wait at its next poll.
+    nonisolated static func waitForGuest(
+        socketPath: String,
+        budget: VPhoneGuestWait.Budget,
+        pollInterval: TimeInterval,
+        panicked: @escaping @Sendable () -> Bool,
+        exited: @escaping @Sendable () -> Bool,
+        progress: @escaping @Sendable (Int) -> Void = { _ in },
+    ) async -> VPhoneGuestWait.Outcome {
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            // The wait sleeps and blocks on the main queue for up to minutes, so
+            // it gets its own thread rather than one of the cooperative pool's.
+            await withCheckedContinuation { continuation in
+                Thread.detachNewThread {
+                    continuation.resume(returning: VPhoneGuestWait.run(
+                        budget: budget,
+                        pollInterval: pollInterval,
+                        ping: { VPhoneControlSocket.ping(socketPath: socketPath) },
+                        exited: exited,
+                        panicked: panicked,
+                        cancelled: { cancelled.withLock { $0 } },
+                        progress: progress,
+                    ))
                 }
             }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            return false
-        }
-        defer { close(fd) }
-        var timeout = timeval(tv_sec: 2, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        var noSigPipe: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        let connected = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard connected == 0 else {
-            return false
-        }
-        let request = Data("{\"t\":\"ping\",\"screen\":false}\n".utf8)
-        let written = request.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
-        guard written == request.count else {
-            return false
-        }
-        var reply = Data()
-        var buffer = [UInt8](repeating: 0, count: 512)
-        while reply.count < 4096 {
-            let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
-            guard count > 0 else {
-                return false
-            }
-            reply.append(contentsOf: buffer.prefix(count))
-            if let newline = reply.firstIndex(of: 0x0A),
-               let json = try? JSONSerialization.jsonObject(with: Data(reply[..<newline])) as? [String: Any]
-            {
-                return json["ok"] as? Bool == true
-            }
-        }
-        return false
     }
 }
 

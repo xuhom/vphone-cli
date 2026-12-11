@@ -125,6 +125,9 @@ extension VPhoneMenuController {
         trackpadItem.state = VPhoneTrackpadGestures.isEnabled ? .on : .off
         trackpadGesturesItem = trackpadItem
         menu.addItem(trackpadItem)
+        let rightClickHomeItem = makeItem("Right Click Presses Home", action: #selector(toggleRightClickHome(_:)))
+        rightClickHomeItem.state = VPhoneSecondaryClickHome.isEnabled ? .on : .off
+        menu.addItem(rightClickHomeItem)
         // On a guest with a pointer of its own (an iPad) the mouse is that
         // pointer or a finger; saved, like the trackpad switch, for every window.
         let mouseModeItem = NSMenuItem(title: "Mouse Over Display", action: nil, keyEquivalent: "")
@@ -190,6 +193,7 @@ extension VPhoneMenuController {
         )
         unlockAtStartupItem = unlockItem
         menu.addItem(unlockItem)
+        menu.addItem(buildPauseItem())
         let restart = makeItem("Restart Guest…", action: #selector(restartGuest), symbol: "arrow.clockwise")
         restart.isEnabled = false
         restartGuestItem = restart
@@ -426,6 +430,14 @@ extension VPhoneMenuController {
         captureView?.trackpadGesturesEnabled = enabled
     }
 
+    /// Restores the pre-secondary-click behaviour. Persisted, as the trackpad
+    /// switch is.
+    @objc func toggleRightClickHome(_ sender: NSMenuItem) {
+        let enabled = !VPhoneSecondaryClickHome.isEnabled
+        VPhoneSecondaryClickHome.isEnabled = enabled
+        sender.state = enabled ? .on : .off
+    }
+
     /// Saved for every window of every machine, as the trackpad switch is.
     @objc func setGuestMouseMode(_ sender: NSMenuItem) {
         guard let mode = (sender.representedObject as? String).flatMap(VPhoneGuestMouseMode.init(rawValue:)) else { return }
@@ -505,6 +517,7 @@ extension VPhoneMenuController {
             guard response == .alertFirstButtonReturn else { return }
             Task {
                 do {
+                    try await self.resumeIfPaused()
                     try await self.control.restartGuest()
                 } catch let VPhoneGuestControl.ControlError.guestError(message) {
                     print("[restart] guest refused: \(message)")
@@ -537,6 +550,7 @@ extension VPhoneMenuController {
             guard response == .alertFirstButtonReturn else { return }
             Task {
                 do {
+                    try await self.resumeIfPaused()
                     try await self.control.shutDownGuest()
                 } catch let VPhoneGuestControl.ControlError.guestError(message) {
                     print("[shutdown] guest refused: \(message)")

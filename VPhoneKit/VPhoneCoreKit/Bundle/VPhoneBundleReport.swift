@@ -4,6 +4,8 @@ public struct VPhoneBundleReport: Codable, Equatable, Sendable {
     public let name: String
     public let cpuCount: Int
     public let memoryMB: Int
+    /// Elastic VirtIO balloon memory floor in MB, or nil when not set.
+    public let minimumMemoryMB: Int?
     public let diskSizeBytes: Int64
     public let network: VPhoneVirtualMachineManifest.NetworkConfig
     public let restoreInfo: VPhoneRestoreInfo?
@@ -29,6 +31,10 @@ public struct VPhoneBundleReport: Codable, Equatable, Sendable {
     /// Whether vphone-vm holds the guest's CoreDevice tunnel open. Always
     /// present, like `unlocksAtStartup`.
     public let holdsDeveloperTunnel: Bool
+    /// Whether vphone-vm gives the guest a USB Bluetooth dongle. Always present.
+    public let usesHardwareBluetooth: Bool
+    /// Whether vphone-vm records the guest's Bluetooth HCI traffic. Always present.
+    public let capturesBluetooth: Bool
     /// The boot ROM the machine starts from: `openavb` or `apple`. Nil when the
     /// manifest names none (the framework's built-in ROM) or it cannot be
     /// read. Added with OpenAVB.
@@ -41,13 +47,19 @@ public struct VPhoneBundleReport: Codable, Equatable, Sendable {
         name = bundle.name
         cpuCount = Int(bundle.manifest.cpuCount)
         memoryMB = Int(bundle.manifest.memorySize / (1024 * 1024))
+        minimumMemoryMB = bundle.manifest.minimumMemorySize.map { Int($0 / (1024 * 1024)) }
         diskSizeBytes = bundle.diskSizeBytes
         // Report the effective setting so clients do not have to duplicate the
         // legacy fixed-address exception when the manifest has no explicit flag.
         let configuredNetwork = bundle.manifest.networkConfig
-        network = configuredNetwork.mode == .nat
+        let effectiveNetwork = configuredNetwork.mode == .nat
             ? configuredNetwork.with(reachesPeers: .some(VPhoneNetworking.reachesPeers(configuredNetwork)))
             : configuredNetwork
+        // The JSON goes to scripts and logs; carry the intercept with its
+        // password redacted, as `vm info` prints it.
+        network = effectiveNetwork.with(intercept: .some(effectiveNetwork.intercept.map(
+            VPhoneVirtualMachineManifest.NetworkConfig.redactIntercept,
+        )))
         restoreInfo = VPhoneRestoreInfo.load(fromBundle: bundle)
         customFirmwareInstalled = VPhoneRestoreInfo.customFirmwareInstalled(inBundle: bundle)
         udid = VPhoneRestoreOperations.resolveUDID(bundle: bundle)
@@ -59,6 +71,8 @@ public struct VPhoneBundleReport: Codable, Equatable, Sendable {
         templateMatch = source.map { VPhoneMachineTemplates.match(of: $0, in: library) }
         syncsHostLocation = bundle.manifest.sharesHostLocation
         holdsDeveloperTunnel = bundle.manifest.keepsDeveloperTunnelOpen
+        usesHardwareBluetooth = bundle.manifest.usesHardwareBluetooth
+        capturesBluetooth = bundle.manifest.capturesBluetooth
         bootROM = VPhoneBootROM.kind(ofMachineAt: bundle.url)?.rawValue
         sepROM = VPhoneSEPROM.kind(ofMachineAt: bundle.url)?.rawValue
     }

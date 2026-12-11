@@ -121,6 +121,263 @@ struct ManifestTests {
         #expect(edited.updating(holdsDeveloperTunnel: !enabled).keepsDeveloperTunnelOpen == !enabled)
     }
 
+    @Test func `old manifests leave hardware Bluetooth off`() throws {
+        let data = try PropertyListEncoder().encode(sampleManifest())
+        let plist = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        #expect(plist["hardwareBluetooth"] == nil)
+        let loaded = try PropertyListDecoder().decode(VPhoneVirtualMachineManifest.self, from: data)
+        #expect(!loaded.usesHardwareBluetooth)
+    }
+
+    @Test(arguments: [true, false])
+    func `hardware Bluetooth setting survives plist and unrelated edits`(enabled: Bool) throws {
+        let data = try PropertyListEncoder().encode(sampleManifest().updating(hardwareBluetooth: enabled))
+        let loaded = try PropertyListDecoder().decode(VPhoneVirtualMachineManifest.self, from: data)
+        #expect(loaded.hardwareBluetooth == enabled)
+        let edited = loaded.updating(cpuCount: 4, syncsHostLocation: true)
+        #expect(edited.usesHardwareBluetooth == enabled)
+        #expect(edited.updating(guestDevice: .default).usesHardwareBluetooth == enabled)
+        #expect(edited.updating(romImages: .default).usesHardwareBluetooth == enabled)
+        #expect(edited.updating(hardwareBluetooth: !enabled).usesHardwareBluetooth == !enabled)
+    }
+
+    @Test func `old manifests leave Bluetooth capture off`() throws {
+        let data = try PropertyListEncoder().encode(sampleManifest())
+        let plist = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        #expect(plist["bluetoothCapture"] == nil)
+        let loaded = try PropertyListDecoder().decode(VPhoneVirtualMachineManifest.self, from: data)
+        #expect(!loaded.capturesBluetooth)
+    }
+
+    @Test(arguments: [true, false])
+    func `Bluetooth capture setting survives plist and unrelated edits`(enabled: Bool) throws {
+        let data = try PropertyListEncoder().encode(sampleManifest().updating(bluetoothCapture: enabled))
+        let loaded = try PropertyListDecoder().decode(VPhoneVirtualMachineManifest.self, from: data)
+        #expect(loaded.bluetoothCapture == enabled)
+        let edited = loaded.updating(cpuCount: 4, syncsHostLocation: true, hardwareBluetooth: !enabled)
+        #expect(edited.capturesBluetooth == enabled)
+        #expect(edited.updating(guestDevice: .default).capturesBluetooth == enabled)
+        #expect(edited.updating(romImages: .default).capturesBluetooth == enabled)
+        #expect(edited.updating(bluetoothCapture: !enabled).capturesBluetooth == !enabled)
+    }
+
+    // MARK: - cameraSources
+
+    @Test func `old manifests have no camera sources`() throws {
+        let data = try PropertyListEncoder().encode(sampleManifest())
+        let plist = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        #expect(plist["cameraSources"] == nil)
+        let loaded = try PropertyListDecoder().decode(VPhoneVirtualMachineManifest.self, from: data)
+        #expect(loaded.cameraSources == nil)
+    }
+
+    @Test func `camera sources survive plist and unrelated edits`() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sources = [
+            VPhoneCameraSource(kind: .systemCamera, cameraDeviceID: "cam-1", rotation: 1, back: true),
+            VPhoneCameraSource(kind: .videoFile, videoPath: "/tmp/clip.mov", front: true),
+            VPhoneCameraSource(kind: .testPattern),
+        ]
+        let url = dir.appendingPathComponent("config.plist")
+        try sampleManifest().updating(cameraSources: sources).write(to: url)
+        let loaded = try VPhoneVirtualMachineManifest.load(from: url)
+        #expect(loaded.cameraSources == sources)
+
+        let edited = loaded.updating(cpuCount: 4, syncsHostLocation: true)
+        #expect(edited.cameraSources == sources)
+        #expect(edited.updating(guestDevice: .default).cameraSources == sources)
+        #expect(edited.updating(romImages: .default).cameraSources == sources)
+
+        var rotated = sources
+        rotated[0].rotation = 3
+        try edited.updating(cameraSources: rotated).write(to: url)
+        #expect(try VPhoneVirtualMachineManifest.load(from: url).cameraSources == rotated)
+
+        try edited.updating(cameraSources: []).write(to: url)
+        #expect(try VPhoneVirtualMachineManifest.load(from: url).cameraSources == [])
+    }
+
+    /// Bad entries are dropped, a bad rotation is 0, and the sides are
+    /// normalized; the manifest still loads.
+    @Test func `bad camera sources never stop the config loading`() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("config.plist")
+        try sampleManifest().write(to: url)
+        var plist = try #require(PropertyListSerialization.propertyList(
+            from: Data(contentsOf: url), format: nil,
+        ) as? [String: Any])
+        plist["cameraSources"] = [
+            ["kind": "hologram", "front": true, "back": true],
+            ["kind": "videoFile", "front": true, "back": true],
+            ["kind": "videoFile", "videoPath": "", "front": true, "back": false],
+            ["kind": "systemCamera", "rotation": 9, "front": false, "back": false],
+            ["kind": "testPattern", "front": "yes", "back": false],
+            ["kind": "videoFile", "videoPath": "relative.mov", "front": false, "back": false],
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: url)
+
+        let loaded = try VPhoneVirtualMachineManifest.load(from: url)
+        let sources = try #require(loaded.cameraSources)
+        #expect(sources.map(\.kind) == [.systemCamera, .videoFile])
+        #expect(sources[0].rotation == 0)
+        #expect(sources[1].videoPath == "relative.mov")
+        #expect(sources.filter(\.front).count == 1)
+        #expect(sources.filter(\.back).count == 1)
+        #expect(sources[0].front && sources[0].back)
+
+        plist["cameraSources"] = "not a list"
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: url)
+        #expect(try VPhoneVirtualMachineManifest.load(from: url).cameraSources == nil)
+    }
+
+    @Test func `minimum memory floor survives plist, unrelated edits, and clearing`() throws {
+        let floorBytes: UInt64 = 4096 * 1024 * 1024
+        let defaultData = try PropertyListEncoder().encode(sampleManifest())
+        let defaultPlist = try #require(PropertyListSerialization.propertyList(from: defaultData, format: nil) as? [String: Any])
+        #expect(defaultPlist["minimumMemorySize"] == nil)
+
+        let data = try PropertyListEncoder().encode(sampleManifest().updating(minimumMemorySize: .some(floorBytes)))
+        let loaded = try PropertyListDecoder().decode(VPhoneVirtualMachineManifest.self, from: data)
+        #expect(loaded.minimumMemorySize == floorBytes)
+        let edited = loaded.updating(cpuCount: 4, syncsHostLocation: true)
+        #expect(edited.minimumMemorySize == floorBytes)
+        #expect(edited.updating(guestDevice: .default).minimumMemorySize == floorBytes)
+        #expect(edited.updating(romImages: .default).minimumMemorySize == floorBytes)
+        #expect(edited.updating(minimumMemorySize: .some(nil)).minimumMemorySize == nil)
+    }
+
+    @Test func `balloon watermarks adapt to small and large targets without oscillation`() {
+        let mib: UInt64 = 1024 * 1024
+        #expect(VPhoneVirtualMachineManifest.minimumAllowedElasticMemorySize == 1536 * mib)
+
+        // Small 2 GiB VM at 1.5 GiB floor: stays stable with ~400-700 MiB free.
+        let small = VPhoneBalloonWatermarks(targetGuestMemoryBytes: 1536 * mib, maxMemoryBytes: 2048 * mib)
+        #expect(small.criticalThresholdBytes == 192 * mib)
+        #expect(small.burstThresholdBytes == 320 * mib)
+        #expect(small.reclaimStepBytes == 128 * mib)
+        #expect(small.burstStepBytes == 256 * mib)
+        #expect(small.settleReclaimThresholdBytes == 576 * mib)
+
+        // Elastic 4 GiB / 2 GiB VM: 700 MiB free at floor neither expands nor oscillates.
+        let elastic4G = VPhoneBalloonWatermarks(targetGuestMemoryBytes: 2048 * mib, maxMemoryBytes: 4096 * mib)
+        #expect(elastic4G.burstThresholdBytes < 400 * mib)
+        #expect(elastic4G.settleReclaimThresholdBytes < 700 * mib)
+
+        // Large 8 GiB target preserves the original verified watermarks.
+        let large = VPhoneBalloonWatermarks(targetGuestMemoryBytes: 8192 * mib, maxMemoryBytes: 8192 * mib)
+        #expect(large.criticalThresholdBytes == 640 * mib)
+        #expect(large.urgentDriftThresholdBytes == 896 * mib)
+        #expect(large.burstThresholdBytes == 1152 * mib)
+        #expect(large.reclaimStepBytes == 256 * mib)
+        #expect(large.burstStepBytes == 512 * mib)
+        #expect(large.settleReclaimThresholdBytes == 1664 * mib)
+
+        // Anti-oscillation invariant across all common VM envelopes:
+        // reclaiming one step always leaves at least 128 MiB above the burst band.
+        for maxMB: UInt64 in [2048, 3072, 4096, 6144, 8192, 16384] {
+            for targetMB: UInt64 in [1536, 2048, 3072, 4096, 6144, 8192] where targetMB <= maxMB {
+                let w = VPhoneBalloonWatermarks(
+                    targetGuestMemoryBytes: targetMB * mib,
+                    maxMemoryBytes: maxMB * mib,
+                )
+                #expect(w.criticalThresholdBytes < w.urgentDriftThresholdBytes)
+                #expect(w.urgentDriftThresholdBytes < w.burstThresholdBytes)
+                #expect(w.settleReclaimThresholdBytes - w.reclaimStepBytes >= w.burstThresholdBytes + 128 * mib)
+                #expect(w.pressureReclaimThresholdBytes - w.pressureStepBytes >= w.burstThresholdBytes + 128 * mib)
+            }
+        }
+    }
+
+    @Test func `guest pressure polling stays off when unballooned and host pressure is normal`() {
+        let mib: UInt64 = 1024 * 1024
+        let maxMem: UInt64 = 4096 * mib
+
+        // Default unballooned steady state: zero idle VSOCK wakeups.
+        #expect(!VPhoneBalloonWatermarks.shouldPollGuestPressure(
+            driverReady: true,
+            autoMode: true,
+            hostPressureActive: false,
+            inflatedPages16K: 0,
+            targetPFNs: 0,
+            minimumFloorBytes: nil,
+            memorySizeBytes: maxMem,
+        ))
+
+        // Floor equal to max memory is effectively unballooned.
+        #expect(!VPhoneBalloonWatermarks.shouldPollGuestPressure(
+            driverReady: true,
+            autoMode: true,
+            hostPressureActive: false,
+            inflatedPages16K: 0,
+            targetPFNs: 0,
+            minimumFloorBytes: maxMem,
+            memorySizeBytes: maxMem,
+        ))
+
+        // Before DRIVER_OK, never poll even with a floor configured.
+        #expect(!VPhoneBalloonWatermarks.shouldPollGuestPressure(
+            driverReady: false,
+            autoMode: true,
+            hostPressureActive: true,
+            inflatedPages16K: 0,
+            targetPFNs: 524_288,
+            minimumFloorBytes: 2048 * mib,
+            memorySizeBytes: maxMem,
+        ))
+
+        // Host warning/critical pressure wakes polling immediately.
+        #expect(VPhoneBalloonWatermarks.shouldPollGuestPressure(
+            driverReady: true,
+            autoMode: true,
+            hostPressureActive: true,
+            inflatedPages16K: 0,
+            targetPFNs: 0,
+            minimumFloorBytes: nil,
+            memorySizeBytes: maxMem,
+        ))
+
+        // Configured elastic floor below max memory enables polling.
+        #expect(VPhoneBalloonWatermarks.shouldPollGuestPressure(
+            driverReady: true,
+            autoMode: true,
+            hostPressureActive: false,
+            inflatedPages16K: 0,
+            targetPFNs: 0,
+            minimumFloorBytes: 2048 * mib,
+            memorySizeBytes: maxMem,
+        ))
+
+        // Inflated balloon pages keep polling active even in manual mode.
+        #expect(VPhoneBalloonWatermarks.shouldPollGuestPressure(
+            driverReady: true,
+            autoMode: false,
+            hostPressureActive: false,
+            inflatedPages16K: 1024,
+            targetPFNs: 4096,
+            minimumFloorBytes: nil,
+            memorySizeBytes: maxMem,
+        ))
+
+        // Manual mode at full RAM does not poll.
+        #expect(!VPhoneBalloonWatermarks.shouldPollGuestPressure(
+            driverReady: true,
+            autoMode: false,
+            hostPressureActive: true,
+            inflatedPages16K: 0,
+            targetPFNs: 0,
+            minimumFloorBytes: 2048 * mib,
+            memorySizeBytes: maxMem,
+        ))
+    }
+
     @Test func `network config round trips through plist`() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
@@ -239,6 +496,135 @@ struct ManifestTests {
         try sampleManifest().write(to: url)
         #expect(try String(contentsOf: outside, encoding: .utf8) == "keep")
         #expect(VPhoneVirtualMachineManifest.fileKind(at: url) == .regularFile)
+    }
+
+    // MARK: - intercept / interceptBlockQUIC
+
+    /// Encode `sampleManifest()`, overlay the given `networkConfig` entries,
+    /// and return the plist data so a decode can be asserted.
+    private func manifestData(networkConfig overrides: [String: Any]) throws -> Data {
+        let data = try PropertyListEncoder().encode(sampleManifest())
+        var plist = try #require(
+            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        var net = (plist["networkConfig"] as? [String: Any]) ?? [:]
+        for (key, value) in overrides { net[key] = value }
+        plist["networkConfig"] = net
+        return try PropertyListSerialization.data(
+            fromPropertyList: plist, format: .binary, options: 0)
+    }
+
+    private func decodeManifest(networkConfig overrides: [String: Any]) throws
+        -> VPhoneVirtualMachineManifest {
+        try PropertyListDecoder().decode(
+            VPhoneVirtualMachineManifest.self, from: manifestData(networkConfig: overrides))
+    }
+
+    private typealias Cfg = VPhoneVirtualMachineManifest.NetworkConfig
+
+    @Test func `intercept endpoint parses and round-trips`() throws {
+        let loaded = try decodeManifest(networkConfig: ["intercept": "127.0.0.1:1080"])
+        #expect(loaded.networkConfig.intercept == "127.0.0.1:1080")
+        let parsed = try Cfg.parseInterceptEndpoint("127.0.0.1:1080")
+        #expect(parsed.host == "127.0.0.1")
+        #expect(parsed.port == 1080)
+        #expect(parsed.user == nil)
+        #expect(parsed.password == nil)
+
+        // Round-trips through encode/decode.
+        let data = try PropertyListEncoder().encode(loaded)
+        let again = try PropertyListDecoder().decode(VPhoneVirtualMachineManifest.self, from: data)
+        #expect(again.networkConfig.intercept == "127.0.0.1:1080")
+    }
+
+    /// Decode keeps the raw string verbatim; grammar validation is at
+    /// config/plan time, not manifest decode.
+    @Test func `intercept decodes verbatim without grammar validation`() throws {
+        let loaded = try decodeManifest(networkConfig: ["intercept": "not a valid endpoint"])
+        #expect(loaded.networkConfig.intercept == "not a valid endpoint")
+    }
+
+    @Test func `bracketed IPv6 intercept parses with brackets stripped`() throws {
+        let parsed = try Cfg.parseInterceptEndpoint("[::1]:1080")
+        #expect(parsed.host == "::1")
+        #expect(parsed.port == 1080)
+    }
+
+    @Test func `socks5 URL parses credentials`() throws {
+        let userOnly = try Cfg.parseInterceptEndpoint("socks5://u@127.0.0.1:1080")
+        #expect(userOnly.host == "127.0.0.1")
+        #expect(userOnly.port == 1080)
+        #expect(userOnly.user == "u")
+        #expect(userOnly.password == nil)
+
+        let userPass = try Cfg.parseInterceptEndpoint("socks5://u:p@127.0.0.1:1080")
+        #expect(userPass.user == "u")
+        #expect(userPass.password == "p")
+    }
+
+    /// The three recognised tokens are preserved verbatim for later
+    /// substitution: `${vm.name}`/`${vm.id}` as the username, `${env:NAME}`
+    /// as the password (its colon would otherwise split the userinfo).
+    @Test func `valid intercept tokens are accepted`() throws {
+        #expect(try Cfg.parseInterceptEndpoint("socks5://${vm.name}@h:1080").user == "${vm.name}")
+        #expect(try Cfg.parseInterceptEndpoint("socks5://${vm.id}@h:1080").user == "${vm.id}")
+        #expect(try Cfg.parseInterceptEndpoint("socks5://u:${env:PW}@h:1080").password == "${env:PW}")
+    }
+
+    @Test(arguments: [
+        "127.0.0.1",        // missing port
+        "127.0.0.1:0",      // port out of range
+        "127.0.0.1:65536",  // port out of range
+        ":1080",            // empty host
+        "http://h:1",       // wrong scheme
+        "socks5://h:abc",   // non-numeric port
+        "socks5://${bogus}@h:1", // unrecognised token
+    ])
+    func `malformed intercept is rejected by the parser`(value: String) {
+        #expect(throws: (any Error).self) { try Cfg.parseInterceptEndpoint(value) }
+    }
+
+    /// A literal password never leaks: the reject message redacts it to `***`,
+    /// whether or not `URLComponents` parses the value.
+    @Test(arguments: ["socks5://u:s3cret@h:abc", "socks5://u:s3cret@:1080"])
+    func `a literal password is redacted in the reject message`(value: String) {
+        do {
+            _ = try Cfg.parseInterceptEndpoint(value)
+            Issue.record("expected \(value) to be rejected")
+        } catch {
+            let message = String(describing: error)
+            #expect(message.contains("***"))
+            #expect(!message.contains("s3cret"))
+        }
+    }
+
+    @Test func `non-boolean interceptBlockQUIC is rejected`() throws {
+        for bad: Any in ["yes", 1] {
+            #expect(throws: DecodingError.self) {
+                _ = try decodeManifest(networkConfig: ["interceptBlockQUIC": bad])
+            }
+        }
+    }
+
+    @Test func `interceptBlockQUIC defaults false and round-trips true`() throws {
+        #expect(!(try decodeManifest(networkConfig: [:]).networkConfig.blockQUIC))
+        let on = try decodeManifest(networkConfig: ["interceptBlockQUIC": true])
+        #expect(on.networkConfig.blockQUIC)
+        let data = try PropertyListEncoder().encode(on)
+        let again = try PropertyListDecoder().decode(VPhoneVirtualMachineManifest.self, from: data)
+        #expect(again.networkConfig.blockQUIC)
+    }
+
+    @Test func `interceptUDP and interceptDNS default off and round-trip`() throws {
+        let absent = try decodeManifest(networkConfig: [:]).networkConfig
+        #expect(!absent.udp)
+        #expect(absent.interceptDNS == nil)
+        let on = try decodeManifest(networkConfig: ["interceptUDP": true, "interceptDNS": "1.1.1.1"])
+        #expect(on.networkConfig.udp)
+        #expect(on.networkConfig.interceptDNS == "1.1.1.1")
+        let data = try PropertyListEncoder().encode(on)
+        let again = try PropertyListDecoder().decode(VPhoneVirtualMachineManifest.self, from: data)
+        #expect(again.networkConfig.udp)
+        #expect(again.networkConfig.interceptDNS == "1.1.1.1")
     }
 }
 

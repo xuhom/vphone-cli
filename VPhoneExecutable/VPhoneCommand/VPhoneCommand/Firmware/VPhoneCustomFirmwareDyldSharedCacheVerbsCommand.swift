@@ -88,8 +88,10 @@ enum VPhoneCustomFirmwareDyldSharedCacheVerbs {
             VPhoneCustomFirmwarePatchMetalVertexIDFormatCommand.self,
             VPhoneCustomFirmwarePatchGLESPrimitiveRestartCommand.self,
             VPhoneCustomFirmwarePatchTextRecognitionANECommand.self,
+            VPhoneCustomFirmwarePatchAFSCLZ4FallbackCommand.self,
             VPhoneCustomFirmwarePatchMetalCacheReuseKeyCommand.self,
             VPhoneCustomFirmwarePatchGLESPointDrawCommand.self,
+            VPhoneCustomFirmwarePatchGLESBlitCommand.self,
             VPhoneCustomFirmwarePatchGLESDepthClipCommand.self,
             VPhoneCustomFirmwarePatchHomeViewEnvironmentCommand.self,
             VPhoneCustomFirmwarePatchSettingsSoftwareUpdateCommand.self,
@@ -102,6 +104,7 @@ enum VPhoneCustomFirmwareDyldSharedCacheVerbs {
             VPhoneCustomFirmwarePatchIOS16MachPortsCommand.self,
             VPhoneCustomFirmwarePrepareIOS16SurfaceCommand.self,
             VPhoneCustomFirmwarePrepareIOS16FramebufferCommand.self,
+            VPhoneCustomFirmwarePrepareVideoDecoderCommand.self,
             VPhoneCustomFirmwarePatchIOMFBForceKernCommand.self,
             VPhoneCustomFirmwarePatchQuartzCoreUnrotatedFramebufferCommand.self,
             VPhoneCustomFirmwarePatchDyldSharedCacheMaxSlideCommand.self,
@@ -142,6 +145,23 @@ enum VPhoneCustomFirmwareDyldSharedCacheVerbs {
     }
 }
 
+/// Where the X1 verbs keep their plans: the user's data root unless told
+/// otherwise. A plan is keyed on the cache's bytes and this build, so reusing
+/// one is the same as planning again.
+struct X1PlanCacheOptions: ParsableArguments {
+    @Option(name: .customLong("plan-cache"), help: "Directory for stored X1 plans (default: x1-plans in the vphone data root)")
+    var directory: String?
+
+    @Flag(name: .customLong("no-plan-cache"), help: "Plan from scratch and store nothing")
+    var disabled = false
+
+    var cache: DyldSharedCacheArm64eX1PlanCache? {
+        guard !disabled else { return nil }
+        return directory.map { DyldSharedCacheArm64eX1PlanCache(root: URL(fileURLWithPath: $0)) }
+            ?? DyldSharedCacheArm64eX1PlanCache()
+    }
+}
+
 struct VPhoneCustomFirmwarePatchArm64eX1BootstrapCacheCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "patch-arm64e-x1-bootstrap-cache",
@@ -151,6 +171,7 @@ struct VPhoneCustomFirmwarePatchArm64eX1BootstrapCacheCommand: ParsableCommand {
     @Argument(transform: URL.init(fileURLWithPath:)) var directory: URL
     @Flag(name: .customLong("dry-run")) var dryRun = false
     @OptionGroup var undo: DyldSharedCacheUndoOptions
+    @OptionGroup var planCache: X1PlanCacheOptions
 
     func run() throws {
         var captured = DyldSharedCacheUndoLog()
@@ -159,6 +180,7 @@ struct VPhoneCustomFirmwarePatchArm64eX1BootstrapCacheCommand: ParsableCommand {
             dryRun: dryRun,
             captureUndo: undo.captures,
             onUndo: { captured.merge($0) },
+            planCache: planCache.cache,
             log: VPhoneCustomFirmwareDyldSharedCacheVerbs.stdout,
         )
         try undo.persist(captured, dryRun: dryRun)
@@ -174,6 +196,7 @@ struct VPhoneCustomFirmwarePatchArm64eX1CacheCommand: ParsableCommand {
     @Argument(transform: URL.init(fileURLWithPath:)) var directory: URL
     @Flag(name: .customLong("dry-run")) var dryRun = false
     @OptionGroup var undo: DyldSharedCacheUndoOptions
+    @OptionGroup var planCache: X1PlanCacheOptions
 
     func run() throws {
         var captured = DyldSharedCacheUndoLog()
@@ -182,6 +205,7 @@ struct VPhoneCustomFirmwarePatchArm64eX1CacheCommand: ParsableCommand {
             dryRun: dryRun,
             captureUndo: undo.captures,
             onUndo: { captured.merge($0) },
+            planCache: planCache.cache,
             log: VPhoneCustomFirmwareDyldSharedCacheVerbs.stdout,
         )
         try undo.persist(captured, dryRun: dryRun)
@@ -325,6 +349,47 @@ struct VPhoneCustomFirmwarePatchTextRecognitionANECommand: ParsableCommand {
     }
 }
 
+// MARK: - patch-afsc-lz4-fallback
+
+struct VPhoneCustomFirmwarePatchAFSCLZ4FallbackCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "patch-afsc-lz4-fallback",
+        abstract: "Route AppleFSCompression LZ4 decmpfs types 15/16 to built-in default type 8 (LZVN)",
+    )
+
+    @Argument(
+        help: "The guest's /System/Library/Caches/com.apple.dyld directory",
+        transform: URL.init(fileURLWithPath:),
+    )
+    var chunksDirectory: URL
+
+    @Flag(name: .customLong("dry-run"), help: "Report the patch sites without writing")
+    var dryRun = false
+
+    @OptionGroup var undo: DyldSharedCacheUndoOptions
+
+    func run() throws {
+        var captured = DyldSharedCacheUndoLog()
+        do {
+            try DyldSharedCacheAFSCLZ4FallbackPatcher.patch(
+                chunksDirectory: chunksDirectory,
+                dryRun: dryRun,
+                captureUndo: undo.captures,
+                onUndo: { captured.merge($0) },
+                log: VPhoneCustomFirmwareDyldSharedCacheVerbs.stdout,
+            )
+        } catch {
+            do {
+                try undo.persist(captured, dryRun: dryRun)
+            } catch let persistenceError {
+                throw ValidationError("\(error.localizedDescription) Recovery undo could not be saved: \(persistenceError.localizedDescription)")
+            }
+            throw error
+        }
+        try undo.persist(captured, dryRun: dryRun)
+    }
+}
+
 // MARK: - patch-gles-primitive-restart
 
 struct VPhoneCustomFirmwarePatchGLESPrimitiveRestartCommand: ParsableCommand {
@@ -430,6 +495,36 @@ struct VPhoneCustomFirmwarePatchGLESDepthClipCommand: ParsableCommand {
         var captured = DyldSharedCacheUndoLog()
         do {
             try DyldSharedCacheGLESDepthClipPatcher.patch(
+                chunksDirectory: chunksDirectory, dryRun: dryRun, captureUndo: undo.captures,
+                onUndo: { captured.merge($0) }, log: VPhoneCustomFirmwareDyldSharedCacheVerbs.stdout
+            )
+        } catch {
+            do { try undo.persist(captured, dryRun: dryRun) }
+            catch let persistenceError {
+                throw ValidationError("\(error.localizedDescription) Recovery undo could not be saved: \(persistenceError.localizedDescription)")
+            }
+            throw error
+        }
+        try undo.persist(captured, dryRun: dryRun)
+    }
+}
+
+// MARK: - patch-gles-blit-orientation
+
+struct VPhoneCustomFirmwarePatchGLESBlitCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "patch-gles-blit-orientation",
+        abstract: "Preserve GLES framebuffer copy orientation on paravirtual Metal"
+    )
+
+    @Argument(transform: URL.init(fileURLWithPath:)) var chunksDirectory: URL
+    @Flag(name: .customLong("dry-run")) var dryRun = false
+    @OptionGroup var undo: DyldSharedCacheUndoOptions
+
+    func run() throws {
+        var captured = DyldSharedCacheUndoLog()
+        do {
+            try DyldSharedCacheGLESBlitPatcher.patch(
                 chunksDirectory: chunksDirectory, dryRun: dryRun, captureUndo: undo.captures,
                 onUndo: { captured.merge($0) }, log: VPhoneCustomFirmwareDyldSharedCacheVerbs.stdout
             )
@@ -622,6 +717,19 @@ struct VPhoneCustomFirmwarePrepareIOS16SurfaceCommand: ParsableCommand {
     @Argument(transform: URL.init(fileURLWithPath:)) var output: URL
     func run() throws {
         let metadata = try DyldSharedCacheIOS16SurfaceAdapter.metadata(directory: chunksDirectory)
+        try metadata.write(to: output, options: .atomic)
+    }
+}
+
+struct VPhoneCustomFirmwarePrepareVideoDecoderCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "prepare-video-decoder",
+        abstract: "Prepare UUID-checked runtime metadata for the PV video decoder compatibility patch"
+    )
+    @Argument(transform: URL.init(fileURLWithPath:)) var chunksDirectory: URL
+    @Argument(transform: URL.init(fileURLWithPath:)) var output: URL
+    func run() throws {
+        let metadata = try DyldSharedCacheVideoDecodeMetadata.metadata(directory: chunksDirectory)
         try metadata.write(to: output, options: .atomic)
     }
 }

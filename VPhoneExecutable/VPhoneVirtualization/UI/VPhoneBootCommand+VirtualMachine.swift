@@ -16,6 +16,10 @@ extension VPhoneBootCommand {
         print("[vphone] Loaded VM manifest from \(config.path)")
 
         let vmDir = config.deletingLastPathComponent()
+        let isVisionOSGuest = manifest.guestDevice.family == .vision
+        let restoredVisionOSVersion = isVisionOSGuest
+            ? VPhoneRestoreInfo.load(fromBundle: VPhoneBundle(url: vmDir, manifest: manifest))?.ios.version
+            : nil
 
         return try VPhoneVirtualMachine.Options(
             configURL: config,
@@ -24,6 +28,7 @@ extension VPhoneBootCommand {
             diskURL: manifest.resolve(path: manifest.diskImage, in: vmDir),
             cpuCount: Int(manifest.cpuCount),
             memorySize: manifest.memorySize,
+            minimumMemorySize: manifest.minimumMemorySize,
             sepStorageURL: manifest.resolve(path: manifest.sepStorage, in: vmDir),
             sepRomURL: manifest.romImages.map { try manifest.resolve(path: $0.avpSEPBooter, in: vmDir) },
             screenWidth: manifest.screenConfig.width,
@@ -31,6 +36,7 @@ extension VPhoneBootCommand {
             screenPPI: manifest.screenConfig.pixelsPerInch,
             screenScale: manifest.screenConfig.scale,
             kernelDebugPort: kernelDebugPort,
+            isDFU: dfu,
             isPadGuest: manifest.guestDevice.isPad,
             isDuoGuest: manifest.guestDevice.productType == "iPhone19,4",
             isDuoInnerDisplay: manifest.usesDuoInnerDisplay,
@@ -39,6 +45,8 @@ extension VPhoneBootCommand {
             isHomePodGuest: manifest.guestDevice.family == .homePod,
             isHomeViewGuest: manifest.guestDevice.family == .homeView,
             isWatchGuest: manifest.guestDevice.family == .watch,
+            isVisionOSGuest: isVisionOSGuest,
+            restoredVisionOSVersion: restoredVisionOSVersion,
             isFoldableGuest: manifest.guestDevice == .iPhone19_4 && !manifest.usesDuoInnerDisplay
         )
     }

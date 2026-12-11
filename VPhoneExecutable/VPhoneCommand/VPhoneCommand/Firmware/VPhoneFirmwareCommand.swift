@@ -584,13 +584,13 @@ struct VPhoneFirmwareSetPatchesCommand: ParsableCommand {
                 "No patch declares \(unknown.joined(separator: ", ")). Run `fw patches` for the identifiers.",
             )
         }
-        let unavailable = Set(block + allow)
-            .subtracting(VPhonePatchCatalogReport.selectablePatches(in: resolved)).sorted()
-        guard unavailable.isEmpty else {
-            throw ValidationError(
-                "Preset \(resolved.identifier) does not include the patch set for \(unavailable.joined(separator: ", ")). Choose a preset that includes that set.",
-            )
-        }
+        let uncarried = VPhonePatchScope.uncarriedPatchMessages(
+            ids: Set(block + allow).sorted(),
+            in: FirmwarePatchSetCatalog.bundled,
+            preset: resolved,
+            presets: FirmwarePatchSetCatalog.builtInPresets,
+        )
+        guard uncarried.isEmpty else { throw ValidationError(uncarried.joined(separator: "\n")) }
         let contradictory = Set(block).intersection(allow).sorted()
         guard contradictory.isEmpty else {
             throw ValidationError(
@@ -781,8 +781,6 @@ struct VPhoneFirmwareKernelcacheCommand: ParsableCommand {
         visibility: .hidden,
     ))
     var linkOnly = false
-    @Option(help: ArgumentHelp("Legacy compatibility option; native extraction ignores this path", valueName: "path", visibility: .hidden))
-    var ipsw: String?
     @Option(name: .customLong("work-parent"), help: ArgumentHelp("Private kernelcache work directory", visibility: .hidden))
     var workParent = "/private/var/tmp"
     @Option(help: ArgumentHelp(
@@ -825,7 +823,7 @@ struct VPhoneFirmwareKernelcacheCommand: ParsableCommand {
             guard !linkOnly else {
                 throw ValidationError("\(name)'s kernelcache mix is not staged. Stage it first: vphone-cli fw kernelcache \(name)")
             }
-            try mixer.stage(input, ipsw: ipsw)
+            try mixer.stage(input)
         }
         try mixer.link(input)
         print("[+] The kernelcache mix is ready; `fw patch` takes it from the cache.")

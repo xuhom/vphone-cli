@@ -204,6 +204,7 @@ public enum VPhoneBundleOperations {
         in library: VPhoneLibrary,
         cpuCount: UInt?,
         memoryMB: UInt64?,
+        minimumMemoryMB: UInt64?? = nil,
         networkMode: VPhoneVirtualMachineManifest.NetworkConfig.NetworkMode? = nil,
         bridgeInterface: String? = nil,
         networkEdit: VPhoneNetworkEdit = VPhoneNetworkEdit(),
@@ -211,6 +212,8 @@ public enum VPhoneBundleOperations {
         syncsHostLocation: Bool? = nil,
         duoDisplayMode: VPhoneVirtualMachineManifest.DuoDisplayMode? = nil,
         holdsDeveloperTunnel: Bool? = nil,
+        hardwareBluetooth: Bool? = nil,
+        bluetoothCapture: Bool? = nil,
     ) throws -> VPhoneBundle {
         let bundle = try library.bundle(named: name)
         if duoDisplayMode != nil, bundle.manifest.guestDevice.productType != "iPhone19,4" {
@@ -222,14 +225,20 @@ public enum VPhoneBundleOperations {
         let network = edit.isEmpty
             ? nil
             : try VPhoneNetworking.merge(into: bundle.manifest.networkConfig, edit: edit)
+        let mappedMinMemory: UInt64?? = minimumMemoryMB.map { inner in
+            inner.map { $0 * 1024 * 1024 }
+        }
         let updated = bundle.manifest.updating(
             cpuCount: cpuCount,
             memorySize: memoryMB.map { $0 * 1024 * 1024 },
+            minimumMemorySize: mappedMinMemory,
             networkConfig: network,
             unlocksAtStartup: unlocksAtStartup,
             syncsHostLocation: syncsHostLocation,
             duoDisplayMode: duoDisplayMode,
             holdsDeveloperTunnel: holdsDeveloperTunnel,
+            hardwareBluetooth: hardwareBluetooth,
+            bluetoothCapture: bluetoothCapture,
         )
         try updated.write(to: bundle.configURL)
         try VPhoneHostFilePermissions.makeAccessible(at: bundle.configURL)

@@ -106,8 +106,8 @@ vphone-launchpad-cli vm create rt-e --block system-debugserver-cfw-install
 | `--no-template` | 템플릿을 복제하지 않고 머신을 단독으로 복원. 경량화 스위치 중 `--slim`만 적용됩니다. `on`(기본값)이면 머신이 자체 설정 부팅을 거쳐 설정 지원을 건너뛰고, `off`이면 설정 지원부터 시작합니다 |
 | `--slim on\|off`, `--trim …`, `--keep-languages …`, `--service-profile …`, `--remove-apps …`, `--keep-apps …` | `vphone-cli vm create`의 경량화 스위치. New Machine과 마찬가지로 Apple 계정은 trimmed 서비스 프로필과 함께 꺼집니다 |
 | `--accounts-off` | 받기는 하지만 아무것도 바꾸지 않습니다 |
-| `--ipsw <path>` | 선택 사항. New Machine의 ipsw 필드처럼, 이 경로로 kernelcache 믹스를 준비하는 2.12.0 번들에만 전달됩니다. 2.12.1 번들은 네이티브로 추출합니다 |
-| `--from <step>` | 생성을 시작할 때의 옵션으로 특정 단계(`findTemplate` … `firstBoot`)부터 다시 시도 |
+| `--bootstrap`, `--bootstrap-packages` | 첫 부팅 뒤 Irisin을 설치하고, 이어서 그 `irisin-cli`로 `owngoal-bootstrap-vphone`을 설치합니다. 새 머신의 **Package Environment** 체크박스와 같습니다. [패키지 환경](../machines/package-environment.md)을 참고하세요. `--bootstrap-packages`에는 `--bootstrap`이 필요합니다. Minimal 또는 Apple Watch 프리셋에서는 둘 다, Apple TV·HomePod·HomeView 게스트에서는 `--bootstrap-packages`가 거부됩니다 |
+| `--from <step>` | 생성을 시작할 때의 옵션으로 특정 단계(`findTemplate` … `firstBoot`, 그 뒤의 `installBootstrap`과 `installBootstrapPackages`)부터 다시 시도 |
 
 파서는 `--iphone-source`, `--cloudos-source`, `--cpu`, `--memory`, `--disk-size`, `--network`, `--keep-artifacts`, `--no-wait`도 받습니다. `vphone-launchpad-cli help`를 참고하세요.
 
@@ -124,7 +124,7 @@ vphone-launchpad-cli vm create rt-e --block system-debugserver-cfw-install
 
 다음 두 경우에는 도우미를 통해 일부 단계를 root로 실행합니다.
 
-- `--preset minimal`(Minimal: 순정 부트 체인, 커널, TXM을 사용하고 복원 전에 시스템을 사용자화)도 경량화 없이 단독으로 복원되며, `fw patch`는 도우미를 통해 root로 실행됩니다. Userspace debugging 상자(`vphone-cli fw patches`의 Features 아래 `userspace-debugging`)는 그 상자가 나열하는 각 패치에 대한 `--allow`에 해당합니다. Trusted darwinOS environment 상자(`trusted-darwinos`, 즉 `--allow filesystem-exp-trusted_darwinos`)는 iPhone 또는 iPad를 trusted darwinOS로 복원하고 cloudOS의 cryptexctl을 추가하므로, 게스트가 실행 중일 때 cryptex를 설치할 수 있습니다(VM 창의 Apps › Install Cryptex…, [Cryptex](../machines/cryptexes.md) 참조). 상자 아래 설명에 그 영향이 적혀 있습니다. 이후 게스트는 Restricted Execution Mode를 강제하고, 리서치 보드 게스트(cloudOS 26.5~26.7)는 개발자 모드를 켤 수 없으며, 상자를 바꾼 내용은 다시 복원해야만 적용됩니다.
+- `--preset minimal`(Minimal: 순정 부트 체인, 커널, TXM을 사용하고 복원 전에 시스템을 사용자화)도 경량화 없이 단독으로 복원되며, `fw patch`는 도우미를 통해 root로 실행됩니다. Userspace debugging 상자(`vphone-cli fw patches`의 Features 아래 `userspace-debugging`)는 그 상자가 나열하는 각 패치에 대한 `--allow`에 해당합니다. 개발자 모드는 iPhone과 같이 게스트에서 직접 켭니다. 설정 › 개인정보 보호 및 보안 › 개발자 모드에서 재시동하고, 게스트가 시작하는 동안 표시되는 화면에서 확인합니다(`llb-exp-nvram_scrub_bypass`가 이 요청을 LLB에 통과시킵니다). 그러면 무료 개인 팀이 Xcode로 빌드한 앱을 Apple 서버 없이 설치하고 실행할 수 있습니다(`filesystem-exp-internal_release_type`, iPhone 및 iPad). Trusted darwinOS environment 상자(`trusted-darwinos`, 즉 `--allow filesystem-exp-trusted_darwinos`)는 iPhone 또는 iPad를 trusted darwinOS로 복원하고 cloudOS의 cryptexctl을 추가하므로, 게스트가 실행 중일 때 cryptex를 설치할 수 있습니다(VM 창의 Apps › Install Cryptex…, [Cryptex](../machines/cryptexes.md) 참조). 상자 아래 설명에 그 영향이 적혀 있습니다. 이후 게스트는 Restricted Execution Mode를 강제하며, 개발자 모드는 동작하지 않습니다. TXM이 그 환경에서는 플랫폼 코드만 실행하므로 Xcode로 빌드한 앱은 실행되지 않습니다. 이 상자를 바꾼 내용은 다시 복원해야만 적용됩니다.
 - cloudOS에 vphone600 구성 요소가 없는 머신(해당 릴리스 자체의 cloudOS, Watch, iOS 18 게스트)은 `fw kernelcache`가 사용자 권한으로 kernelcache 믹스를 빌드합니다. Core Bundle 2.17 이하에서는 준비만 하고 도우미가 root로 링크합니다.
 
 ### 패치 재정의

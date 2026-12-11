@@ -20,14 +20,31 @@ struct VPhoneVirtualMachineLaunchCommand: ParsableCommand {
     var projectRoot: String?
     @Flag(name: .customShort("v"), help: "Increase verbosity: -v tool detail, -vv guest serial, -vvv internal trace")
     var verboseCount: Int
+    @Flag(help: "Start the VM in its own session, log to Launchpad's console log and return once vphoned answers")
+    var detach = false
+    @Option(parsing: .unconditional, help: "With --detach: seconds to wait for vphoned (default 300)")
+    var timeout: Int?
 
     func validate() throws {
         if dfu, apiListen != nil {
             throw ValidationError("`--api-listen` is unavailable with `--dfu`.")
         }
+        if timeout != nil, !detach {
+            throw ValidationError("`--timeout` needs `--detach`.")
+        }
+        if detach, dfu {
+            throw ValidationError("`--detach` is unavailable with `--dfu` (DFU has no vphoned).")
+        }
+        if let timeout, timeout < 1 {
+            throw ValidationError("`--timeout` must be a whole number of seconds, 1 or more.")
+        }
     }
 
+    /// `--timeout` in seconds; `validate()` has already rejected anything else.
+    private var timeoutSeconds: Int { timeout ?? 300 }
+
     func run() throws {
+        if detach { return try runDetached() }
         let v = VPhoneVerbosity(count: verboseCount)
         if name == nil {
             let scan = try lib.library.scan()
@@ -38,6 +55,7 @@ struct VPhoneVirtualMachineLaunchCommand: ParsableCommand {
         let name = try VPhoneVirtualMachineSelection.resolveExisting(name, in: lib.library)
         let bundle = try lib.library.bundle(named: name)
         try VPhoneMachineTemplates.requireBootable(bundleURL: bundle.url)
+        if !dfu { VPhonePatchPresetStore.warnOnBluetoothMismatch(bundle) }
         defer {
             do { try VPhoneHostFilePermissions.makeAccessible(at: bundle.url) }
             catch { fputs("warning: could not set VM file permissions: \(error)\n", stderr) }
@@ -91,6 +109,95 @@ struct VPhoneVirtualMachineLaunchCommand: ParsableCommand {
         }
         throw try ExitCode(launcher.run(args, cwd: bundle.url))
     }
+
+    private func fail(_ message: String) -> ExitCode {
+        fputs("\(message)\n", stderr)
+        return ExitCode(1)
+    }
+
+    /// Re-runs this command as a detached child that logs to Launchpad's
+    /// console log, then waits for vphoned to answer.
+    private func runDetached() throws {
+        let name = try VPhoneVirtualMachineSelection.resolveExisting(name, in: lib.library)
+        let bundle = try lib.library.bundle(named: name)
+        let log = VPhoneMachineConsoleLog.url(
+            libraryRoot: VPhoneMachineConsoleLog.canonical(lib.library.root),
+            name: name,
+            defaultRoot: VPhoneMachineConsoleLog.defaultRoot(),
+        )
+        // Refused before the log is opened, created or truncated. A short-lived
+        // reader (Launchpad's disk meter, Spotlight) is waited out, as a clone's
+        // source is; a VM process or live control socket refuses at once.
+        do { try VPhoneBundleActivity.requireStopped(bundle, waitingForReaders: VPhoneBundleActivity.readerWait) } catch let error as VPhoneBundleActivityError {
+            throw fail("\(error)")
+        }
+
+        var arguments = ["vm", "launch", name]
+        if let root = lib.libraryRoot { arguments += ["-l", root] }
+        if headless { arguments.append("--headless") }
+        if let apiListen { arguments += ["--api-listen", apiListen] }
+        if let kernelDebugPort { arguments += ["--kernel-debug-port", String(kernelDebugPort)] }
+        if let projectRoot { arguments += ["-p", projectRoot] }
+        arguments += Array(repeating: "-v", count: verboseCount)
+
+        let pid: pid_t
+        do {
+            try FileManager.default.createDirectory(
+                at: log.deletingLastPathComponent(), withIntermediateDirectories: true,
+            )
+            try Data().write(to: log)
+            pid = try VPhoneDetachedProcess.spawn(
+                executable: VPhoneResources.runningExecutable(),
+                arguments: arguments,
+                logFile: log,
+                disclaim: false,
+            )
+        } catch {
+            let reason = (error as? VPhoneDetachedProcess.SpawnError)?.description ?? "\(error.localizedDescription) (\(log.path))"
+            throw fail("could not start `\(name)`: \(reason)")
+        }
+        print("pid \(pid)")
+        print("log \(log.path)")
+        fflush(stdout)
+
+        var scanner = VPhoneConsolePanicScanner(url: log)
+        var status: Int32?
+        let socket = bundle.url.appendingPathComponent("vphone.sock").path
+        let outcome = VPhoneGuestWait.run(
+            budget: .seconds(timeoutSeconds),
+            pollInterval: 1,
+            ping: { VPhoneControlSocket.ping(socketPath: socket) },
+            exited: {
+                if status == nil { status = VPhoneDetachedProcess.exitStatus(pid: pid) }
+                return status != nil
+            },
+            panicked: { scanner.hasPanic() },
+            cancelled: { false },
+            progress: { _ in },
+        )
+        let stop = "stop it with `vphone-cli vm stop \(name)`"
+        switch outcome {
+        case let .answered(seconds):
+            print("vphoned answered after \(seconds)s")
+        case .exited:
+            let how = status.map(VPhoneDetachedProcess.describe(status:)) ?? "unknown"
+            throw fail("`\(name)` stopped before vphoned answered (\(how))\nlog: \(log.path)\n\(Self.tail(of: log))")
+        case .panicked:
+            throw fail("`\(name)` had a kernel panic; it is still running (pid \(pid))\nlog: \(log.path)\n\(stop)")
+        case .timedOut, .cancelled:
+            throw fail("vphoned did not answer within \(timeoutSeconds)s; `\(name)` is still running (pid \(pid))\nlog: \(log.path)\n\(stop)")
+        }
+    }
+
+    /// The last 20 lines, from the final 64 KiB of the log.
+    private static func tail(of log: URL) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: log) else { return "" }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        try? handle.seek(toOffset: size > 65536 ? size - 65536 : 0)
+        let text = String(decoding: (try? handle.readToEnd()) ?? Data(), as: UTF8.self)
+        return text.split(separator: "\n", omittingEmptySubsequences: false).suffix(20).joined(separator: "\n")
+    }
 }
 
 // MARK: - vm stop
@@ -103,13 +210,25 @@ struct VPhoneVirtualMachineStopCommand: ParsableCommand {
         Sends SIGINT to the machine's vphone-vm, waits, then sends SIGKILL to whatever of the \
         machine is left. Only processes that run a machine are ever signalled: vphone-vm and \
         Virtualization's VM service holding this machine's disk. Any other process that has the \
-        disk open (Launchpad measuring it, Spotlight, a backup tool) is named, never signalled.
+        disk open (Launchpad measuring it, Spotlight, a backup tool) is named, never signalled. \
+        Once the machine has been signalled, whether it quit on SIGINT or was killed, it waits \
+        about 3 seconds, plus the time each lookup takes, for the machine's processes to exit and \
+        release its state files and control socket, so an immediate 'vm launch' is not refused; \
+        if such a process or the control socket is still there it exits 1 naming it.
         """,
     )
 
     @OptionGroup var lib: VPhoneLibraryOption
     @Argument(help: "VM name") var name: String?
     @Option(name: .shortAndLong, help: "Seconds to wait for graceful shutdown before SIGKILL") var timeout: Int = 20
+
+    // The release wait after the stop, by SIGINT or SIGKILL: at most 30 sleeps
+    // of 0.1 s for the machine's processes to exit and release the state files
+    // and control socket, so about 3 s plus the time of up to 31 lookups, each
+    // a scan of the process table. Reaping completes well under a second; the
+    // rest is headroom.
+    private static let releaseWaitSleeps = 30
+    private static let releaseWaitInterval: TimeInterval = 0.1
 
     func run() throws {
         let name = try VPhoneVirtualMachineSelection.resolveExisting(name, in: lib.library)
@@ -182,6 +301,19 @@ struct VPhoneVirtualMachineStopCommand: ParsableCommand {
             print("\(name): its disk is also open in \(VPhoneProcessHolder.describe(others)), "
                 + "which does not run it and was not signalled")
         }
-        print("\(name): stopped")
+        // Report stopped only once the launch gate would let the machine start
+        // again: no process that runs a machine holds the state files, no
+        // vphone-vm of this config runs and the control socket is not live.
+        // The "others" above are reported, never waited for.
+        let r = VPhoneBundleActivity.confirmStopped(
+            bundle,
+            maxSleeps: Self.releaseWaitSleeps,
+            interval: Self.releaseWaitInterval,
+        )
+        if r.isError {
+            fputs(r.message + "\n", stderr)
+            throw ExitCode(1)
+        }
+        print(r.message)
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import VPhoneCoreKit
 
 /// Runs `vphone-launchpad-cli` requests against the same model the window
 /// shows. Every command goes through the methods the UI calls, so what the
@@ -331,7 +332,7 @@ struct VPhoneLaunchpadControlCommands {
     /// name that two libraries share needs `--root`.
     private func machine(_ request: VPhoneLaunchpadControlRequest) async throws -> VPhoneLaunchpadMachinePath {
         let name = request.arguments[0]
-        let root = request.option("root").map { VPhoneLaunchpadMachineLocations.canonical(URL(fileURLWithPath: $0, isDirectory: true)) }
+        let root = request.option("root").map { VPhoneMachineConsoleLog.canonical(URL(fileURLWithPath: $0, isDirectory: true)) }
         func matches() -> [VPhoneLaunchpadMachinePath] {
             library.machines.map(\.path).filter { $0.name == name && (root == nil || $0.libraryRoot == root) }
         }
@@ -423,25 +424,39 @@ struct VPhoneLaunchpadControlCommands {
     private func waitReady(_ machine: VPhoneLaunchpadMachinePath, timeout: Int, emit: Emit) async throws {
         let socket = Self.controlSocket(machine)
         emit("waiting up to \(timeout)s for vphoned")
-        let started = Date()
-        while Date().timeIntervalSince(started) < Double(timeout) {
-            try Task.checkCancellation()
-            if library.panicked.contains(machine) {
-                throw VPhoneLaunchpadError("\(machine.name) had a kernel panic.", detail: VPhoneLaunchpadMachineLibrary.consoleLog(machine).path)
-            }
-            if let child = library.launchedProcess(machine), !child.isRunning {
-                throw VPhoneLaunchpadError("\(machine.name) stopped before vphoned answered.")
-            }
-            if await Task.detached(operation: { VPhoneLaunchpadCreationPipeline.ping(socketPath: socket) }).value {
-                emit("vphoned answered after \(Int(Date().timeIntervalSince(started)))s")
-                return
-            }
-            try await Task.sleep(for: .seconds(1))
-        }
-        throw VPhoneLaunchpadError(
-            "vphoned did not answer within \(timeout)s.",
-            detail: "Bundles up to 2.0.9 serve vphone.sock only for machines launched with a window.",
+        let library = library
+        let child = library.launchedProcess(machine)
+        let outcome = await VPhoneLaunchpadCreationPipeline.waitForGuest(
+            socketPath: socket,
+            budget: .seconds(timeout),
+            pollInterval: 1,
+            panicked: { DispatchQueue.main.sync { MainActor.assumeIsolated { library.panicked.contains(machine) } } },
+            exited: { child.map { !$0.isRunning } ?? false },
         )
+        switch outcome {
+        case let .answered(seconds):
+            emit("vphoned answered after \(seconds)s")
+        case .cancelled:
+            throw CancellationError()
+        case .panicked:
+            throw VPhoneLaunchpadError("\(machine.name) had a kernel panic.", detail: VPhoneLaunchpadMachineLibrary.consoleLog(machine).path)
+        case .exited:
+            let console = VPhoneLaunchpadMachineLibrary.consoleLog(machine)
+            let logTail = (try? String(contentsOf: console, encoding: .utf8))?
+                .components(separatedBy: .newlines)
+                .suffix(10)
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw VPhoneLaunchpadError(
+                "\(machine.name) stopped before vphoned answered.",
+                detail: (logTail?.isEmpty == false) ? logTail : console.path,
+            )
+        case .timedOut:
+            throw VPhoneLaunchpadError(
+                "vphoned did not answer within \(timeout)s.",
+                detail: "Bundles up to 2.0.9 serve vphone.sock only for machines launched with a window.",
+            )
+        }
     }
 
     private func log(_ request: VPhoneLaunchpadControlRequest) async throws -> Any {
@@ -488,7 +503,7 @@ struct VPhoneLaunchpadControlCommands {
 
     private func create(_ request: VPhoneLaunchpadControlRequest, emit: @escaping Emit) async throws -> Any {
         let name = request.arguments[0]
-        let root = VPhoneLaunchpadMachineLocations.canonical(URL(
+        let root = VPhoneMachineConsoleLog.canonical(URL(
             fileURLWithPath: request.option("root") ?? library.libraryRoot,
             isDirectory: true,
         ))
@@ -557,6 +572,28 @@ struct VPhoneLaunchpadControlCommands {
         let device = request.option("device") ?? iphone.flatMap { source in
             VPhoneLaunchpadIPSW.productType(forSource: source)
         }
+
+        func number(_ option: String, _ fallback: Int) throws -> Int {
+            guard let text = request.option(option) else {
+                return fallback
+            }
+            guard let value = Int(text), value > 0 else {
+                throw VPhoneLaunchpadError("--\(option) takes a positive number.")
+            }
+            return value
+        }
+        let requiresStandaloneRestore = VPhoneLaunchpadMachine.requiresStandaloneRestore(for: device)
+        let (patches, guestPatches, essentialGuestOff) = try await Self.patches(
+            request,
+            commandLine: commandLine,
+            defaultPreset: VPhoneLaunchpadPatchSelection.defaultPreset(forDevice: device),
+            emit: emit,
+        )
+        // The Minimal preset seals the system it restores, which a template's
+        // trim and setup boot would write.
+        let restoredSystem = patches.customisesRestoredSystem
+        // The default cloudOS depends on the preset: Minimal on iOS 27 and
+        // later needs the release's own (`defaultCloudOS(restoredSystem:)`).
         if iphone == nil || cloudOS == nil {
             let result = try await commandLine.run(["fw", "catalog", "--json"], recordInHistory: false)
             guard result.succeeded, let data = result.jsonData else {
@@ -572,39 +609,50 @@ struct VPhoneLaunchpadControlCommands {
                 let known = catalog.guests.map(\.productType).joined(separator: ", ")
                 throw VPhoneLaunchpadError("The firmware catalog has no \(device ?? ""). Choose one of \(known), or pass --iphone-source and --cloudos-source.")
             }
-            guard let pairing = guest.defaultPairing else {
+            // An --iphone-source the catalog lists, or a local copy under its
+            // download's or cache's name, is that pairing's release.
+            let listed = iphone.flatMap { source in
+                let name = (source as NSString).lastPathComponent
+                return guest.pairings.first { $0.ios.url == source }
+                    ?? guest.pairings.first {
+                        guard let url = URL(string: $0.ios.url) else { return false }
+                        return url.lastPathComponent == name || VPhoneLaunchpadIPSW.cacheName(for: url) == name
+                    }
+            }
+            guard let pairing = listed ?? guest.defaultPairing else {
                 throw VPhoneLaunchpadError("Unable to read the firmware catalog. Pass --iphone-source and --cloudos-source.", detail: result.tail)
             }
+            // The release's own cloudOS fits only the release's own iOS, not an
+            // --iphone-source the catalog doesn't know.
+            let releaseCloudOS = iphone == nil || listed != nil
+                ? pairing.defaultCloudOS(restoredSystem: restoredSystem)
+                : pairing.recommendedCloudOS
             iphone = iphone ?? pairing.ios.url
-            cloudOS = cloudOS ?? pairing.recommendedCloudOS.url
+            cloudOS = cloudOS ?? releaseCloudOS.url
             emit("firmware: \(iphone ?? "") + \(cloudOS ?? "")")
         }
 
-        func number(_ option: String, _ fallback: Int) throws -> Int {
-            guard let text = request.option(option) else {
-                return fallback
-            }
-            guard let value = Int(text), value > 0 else {
-                throw VPhoneLaunchpadError("--\(option) takes a positive number.")
-            }
-            return value
+        let templateOnlySlimming = !Self.slimmingSwitches(request).filter { $0 != "slim" }.isEmpty
+        let skipsTemplateForEssentialGuest = !request.flag("no-template")
+            && !requiresStandaloneRestore
+            && !restoredSystem
+            && !essentialGuestOff.isEmpty
+            && !templateOnlySlimming
+        if skipsTemplateForEssentialGuest {
+            emit("note: creating without a template so boot-essential guest patch overrides apply before first boot")
         }
-        let requiresStandaloneRestore = VPhoneLaunchpadFirmwareCatalog.requiresStandaloneRestore(forDevice: device)
-        let (patches, guestPatches) = try await Self.patches(
-            request,
-            commandLine: commandLine,
-            defaultPreset: VPhoneLaunchpadPatchSelection.defaultPreset(forDevice: device),
-            emit: emit,
-        )
-        // The Minimal preset seals the system it restores, which a template's
-        // trim and setup boot would write.
-        let restoredSystem = patches.customisesRestoredSystem
-        let usesTemplate = !request.flag("no-template") && !requiresStandaloneRestore && !restoredSystem
+        let usesTemplate = !request.flag("no-template")
+            && !requiresStandaloneRestore
+            && !restoredSystem
+            && !skipsTemplateForEssentialGuest
+        if usesTemplate, !guestPatches.isEmpty {
+            emit("note: guest patch overrides apply to the clone after the template's setup boot (pass --no-template to apply them before first boot)")
+        }
         let slimming: VPhoneLaunchpadSlimming
         if requiresStandaloneRestore || restoredSystem {
             if !Self.slimmingSwitches(request).isEmpty {
                 throw VPhoneLaunchpadError(requiresStandaloneRestore
-                    ? "This device is restored on its own. The slimming switches do not apply."
+                    ? "Apple TV, HomePod, HomeView and Apple Vision Pro are created without a template. The slimming switches do not apply."
                     : "The \(patches.preset) preset creates a machine without a template; the slimming switches do not apply.")
             }
             var off = VPhoneLaunchpadSlimming()
@@ -613,13 +661,20 @@ struct VPhoneLaunchpadControlCommands {
         } else {
             slimming = try Self.slimming(request, usesTemplate: usesTemplate)
         }
-        // A 2.12.0 bundle stages a kernelcache mix with an ipsw, as New
-        // Machine's ipsw field; a 2.12.1 bundle extracts natively and ignores
-        // it. The creation runs `fw kernelcache` either way, which does nothing
-        // on a cloudOS that still has vphone600 components.
-        let kernelcacheIPSW = request.option("ipsw")
-        if let kernelcacheIPSW, !FileManager.default.isExecutableFile(atPath: kernelcacheIPSW) {
-            throw VPhoneLaunchpadError("--ipsw names \(kernelcacheIPSW), which is not an executable.")
+        // The Package Environment boxes, refused where New Machine greys them
+        // out rather than silently dropped.
+        let bootstrap = VPhoneLaunchpadBootstrapChoice(
+            wantsBootstrap: request.flag("bootstrap"),
+            wantsPackages: request.flag("bootstrap-packages"),
+        )
+        let installs = bootstrap.resolved(presetAllows: !restoredSystem, device: device)
+        if bootstrap.wantsBootstrap, !installs.bootstrap {
+            throw VPhoneLaunchpadError("The \(patches.preset) preset patches no kernel and reseals the system, which Irisin cannot install into.")
+        }
+        if bootstrap.wantsPackages, !installs.packages {
+            throw VPhoneLaunchpadError(installs.bootstrap
+                ? "Irisin's Apple TV package has no irisin-cli; this guest takes --bootstrap without its packages."
+                : "--bootstrap-packages needs --bootstrap.")
         }
         let options = try VPhoneLaunchpadCreationPipeline.Options(
             name: machine.name,
@@ -637,7 +692,9 @@ struct VPhoneLaunchpadControlCommands {
             keepArtifacts: request.flag("keep-artifacts"),
             usesTemplate: usesTemplate,
             slimming: slimming,
-            kernelcacheIPSW: kernelcacheIPSW,
+            installsBootstrap: installs.bootstrap,
+            installsBootstrapPackages: installs.packages,
+            bootstrapLayout: VPhoneLaunchpadBootstrapChoice.layout(device: device),
         )
         return library.create(options)
     }
@@ -652,7 +709,7 @@ struct VPhoneLaunchpadControlCommands {
         commandLine: VPhoneLaunchpadCommandLine,
         defaultPreset: String,
         emit: Emit,
-    ) async throws -> (VPhoneLaunchpadPatchSelection, guest: Set<String>) {
+    ) async throws -> (VPhoneLaunchpadPatchSelection, guest: Set<String>, essentialGuestOff: [String]) {
         let preset = request.option("preset") ?? defaultPreset
         var selection = VPhoneLaunchpadPatchSelection.isPresetFile(preset)
             ? VPhoneLaunchpadPatchSelection(presetFile: preset)
@@ -660,14 +717,14 @@ struct VPhoneLaunchpadControlCommands {
         let block = request.values("block")
         let allow = request.values("allow")
         guard !block.isEmpty || !allow.isEmpty || selection.presetFile != nil else {
-            return (selection, [])
+            return (selection, [], [])
         }
         // A preset file is read here too: its identifier and whether it
         // customises the system before the restore come from the bundle.
         let catalog = try await VPhoneLaunchpadPatchCatalog.read(using: commandLine, machine: nil, preset: selection.presetArgument)
         selection.adoptFile(from: catalog)
         guard !block.isEmpty || !allow.isEmpty else {
-            return (selection, [])
+            return (selection, [], [])
         }
         let overrides: VPhoneLaunchpadPatchOverrides
         do {
@@ -689,15 +746,17 @@ struct VPhoneLaunchpadControlCommands {
         if !unchanged.isEmpty {
             emit("note: preset \(selection.preset) already has \(unchanged.sorted().joined(separator: ", ")) that way")
         }
-        let essentialOff = selection.bootEssentialOff(in: catalog).map(\.identifier)
+        let essentialOffPatches = selection.bootEssentialOff(in: catalog)
+        let essentialOff = essentialOffPatches.map(\.identifier)
         if !essentialOff.isEmpty {
             emit("warning: \(essentialOff.count) boot-essential patch(es) are off — the machine may not boot: \(essentialOff.joined(separator: ", "))")
         }
+        let essentialGuestOff = essentialOffPatches.filter { !$0.isBootChain }.map(\.identifier)
         let bootChain = overrides.bootChainBlocked.map { "-\($0)" } + overrides.bootChainAllowed.map { "+\($0)" }
         let guest = overrides.blocked.intersection(overrides.guestPatches).map { "-\($0)" }
             + overrides.allowed.intersection(overrides.guestPatches).map { "+\($0)" }
         emit("patches: preset \(selection.preset); boot chain \(bootChain.isEmpty ? "as the preset" : bootChain.sorted().joined(separator: " ")); guest \(guest.isEmpty ? "as the preset" : guest.sorted().joined(separator: " "))")
-        return (selection, overrides.guestPatches)
+        return (selection, overrides.guestPatches, essentialGuestOff)
     }
 
     /// The slimming switches the request names.

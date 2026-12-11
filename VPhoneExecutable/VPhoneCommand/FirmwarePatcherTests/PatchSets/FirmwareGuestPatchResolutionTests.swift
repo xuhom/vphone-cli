@@ -16,15 +16,18 @@ struct FirmwareGuestPatchResolutionTests {
         let format = FirmwareGuestSystemPatchSet.metalVertexIDFormat
         let restart = FirmwareGuestSystemPatchSet.glesPrimitiveRestart
         let point = FirmwareGuestSystemPatchSet.glesPointDraw
-        let selected: Set<String> = [format, restart, point]
+        let blit = FirmwareGuestSystemPatchSet.glesBlitOrientation
+        let selected: Set<String> = [format, restart, point, blit]
         let fresh = FirmwareGuestPatchResolution.glesUpdatePolicy(
             enabled: selected, previouslyApplied: [], unavailable: [format], gpuInstalled: false)
         #expect(fresh.skipped == [format, restart])
         #expect(fresh.preserved.isEmpty)
-        let independent = FirmwareGuestPatchResolution.glesUpdatePolicy(
-            enabled: selected, previouslyApplied: [], unavailable: [point], gpuInstalled: true)
-        #expect(independent.skipped == [point])
-        #expect(independent.preserved.isEmpty)
+        for optional in [point, blit] {
+            let independent = FirmwareGuestPatchResolution.glesUpdatePolicy(
+                enabled: selected, previouslyApplied: [], unavailable: [optional], gpuInstalled: true)
+            #expect(independent.skipped == [optional])
+            #expect(independent.preserved.isEmpty)
+        }
         for missing in selected {
             let installed = FirmwareGuestPatchResolution.glesUpdatePolicy(
                 enabled: selected, previouslyApplied: selected, unavailable: [missing], gpuInstalled: true)
@@ -227,27 +230,54 @@ struct FirmwareGuestPatchResolutionTests {
         #expect(!plan.isEnabled(FirmwareGuestSystemPatchSet.tvLocalActivation))
     }
 
-    /// polarisd exits at once on a VM, and launchd panics on its exit unless
-    /// the headset jobs lose their panic-on-crash policy: without it a freshly
-    /// created visionOS 26.4 guest panics at its first boot.
-    @Test func `visionOS preset keeps headset service exits nonfatal and no other preset does`() throws {
+    /// Polaris and Reality Camera can exit during startup on virtual hardware.
+    @Test(arguments: ["26.4", "27.2.1"])
+    func `visionOS preset keeps headset service exits nonfatal and no other preset does`(version: String) throws {
         let identifier = FirmwareGuestSystemPatchSet.visionOSNonfatalServices
         for preset in FirmwarePatchSetCatalog.builtInPresets {
             let plan = try VPhonePatchPlan.resolve(
                 preset: preset, patchSets: FirmwarePatchSetCatalog.bundled,
-                iOSBase: VPhoneVersion("26.4"), cloudOS: VPhoneVersion("26.4"),
+                iOSBase: VPhoneVersion(version), cloudOS: VPhoneVersion("26.4"),
             )
             #expect(plan.isEnabled(identifier) == (preset.identifier == VPhonePatchPreset.visionOSIdentifier), "\(preset.identifier)")
         }
         let vision = try VPhonePatchPlan.resolve(
             preset: FirmwarePatchSetCatalog.visionOSPreset, patchSets: FirmwarePatchSetCatalog.bundled,
-            iOSBase: VPhoneVersion("26.4"), cloudOS: VPhoneVersion("26.4"),
+            iOSBase: VPhoneVersion(version), cloudOS: VPhoneVersion("26.4"),
         )
         for experiment in [FirmwareGuestSystemPatchSet.visionOSVirtualProduct, FirmwareGuestSystemPatchSet.visionOSLegacyUXM,
                            FirmwareGuestSystemPatchSet.visionOSUXMIPC, FirmwareGuestSystemPatchSet.visionOSSkipBuddy,
                            FirmwareGuestSystemPatchSet.visionOSEnvironments, FirmwareGuestSystemPatchSet.visionOSFramePacing]
             + Array(FirmwareGuestSystemPatchSet.visionOSDisplayIPCPatches) {
             #expect(!vision.isEnabled(experiment), "\(experiment) stays an opt-in experiment")
+        }
+    }
+
+    @Test func `visionOS virtual product is available on 27.2 with the two reviewed donors`() throws {
+        let identifier = FirmwareGuestSystemPatchSet.visionOSVirtualProduct
+        let declaration = try #require(FirmwarePatchSetCatalog.allDeclarations.first { $0.identifier == identifier })
+        #expect(declaration.applicability.matches(iOSBase: VPhoneVersion("27.2.1"), cloudOS: VPhoneVersion("26.4")))
+        #expect(declaration.applicability.matches(iOSBase: VPhoneVersion("27.2.1"), cloudOS: VPhoneVersion("27.2")))
+        #expect(!declaration.applicability.matches(iOSBase: VPhoneVersion("27.2.1"), cloudOS: VPhoneVersion("27.3")))
+        #expect(!declaration.applicability.matches(iOSBase: VPhoneVersion("27.3"), cloudOS: VPhoneVersion("26.4")))
+    }
+
+    @Test func `visionOS windowless migration progress is opt in and limited to 27.2`() throws {
+        let identifier = FirmwareGuestSystemPatchSet.visionOSMigrationProgress
+        let cloud = VPhoneVersion("26.4")
+        for preset in FirmwarePatchSetCatalog.builtInPresets {
+            let plan = try VPhonePatchPlan.resolve(
+                preset: preset, patchSets: FirmwarePatchSetCatalog.bundled,
+                iOSBase: VPhoneVersion("27.2.1"), cloudOS: cloud,
+            )
+            #expect(!plan.isEnabled(identifier), "\(preset.identifier) implicitly hides migration progress")
+        }
+        for (version, applicable) in [("26.4", false), ("27.2.1", true), ("27.3", false)] {
+            let plan = try VPhonePatchPlan.resolve(
+                preset: FirmwarePatchSetCatalog.visionOSPreset, patchSets: FirmwarePatchSetCatalog.bundled,
+                iOSBase: VPhoneVersion(version), cloudOS: cloud, allowed: [identifier],
+            )
+            #expect(plan.isEnabled(identifier) == applicable)
         }
     }
 
@@ -336,10 +366,14 @@ struct FirmwareGuestPatchResolutionTests {
             )
             #expect(!plan.isEnabled(identifier), "\(preset.identifier) implicitly enables the native UI service lookup")
         }
+        let hasVisionOS27Support = [FirmwareGuestSystemPatchSet.visionOSHMDPropertiesIPC,
+                                    FirmwareGuestSystemPatchSet.visionOSHMDPresentableIPC,
+                                    FirmwareGuestSystemPatchSet.visionOSHMDSystemSetterIPC].contains(identifier)
         for (base, cloud, applicable) in [
             ("26.4", "26.4", true), ("26.4.1", "26.4.2", true),
             ("26.3", "26.4", false), ("26.5", "26.4", false),
             ("26.4", "26.3", false), ("26.4", "26.5", false), ("27.0", "26.4", false),
+            ("27.2.1", "26.4", hasVisionOS27Support), ("27.2.1", "27.2", hasVisionOS27Support),
         ] {
             let plan = try VPhonePatchPlan.resolve(
                 preset: FirmwarePatchSetCatalog.standardPreset, patchSets: FirmwarePatchSetCatalog.bundled,
@@ -558,6 +592,86 @@ struct FirmwareGuestPatchResolutionTests {
         #expect(declaration.target == .guestFile(path: "/usr/share/vphone/HomePodAirPlay.plist"))
         #expect(!declaration.bootEssential)
         #expect(FirmwarePatchSetCatalog.manualOnlyPatches.contains(airPlay))
+    }
+
+    @Test func `Bluetooth transport conflicts are reported sorted only when both patches are enabled`() {
+        let hci = FirmwareGuestSystemPatchSet.bluetoothHCITransport
+        let virtual = FirmwareGuestSystemPatchSet.virtualBluetooth
+        #expect(FirmwareGuestPatchResolution.conflictingBluetoothTransportPatches(enabled: [hci, virtual]) == [virtual, hci].sorted())
+        #expect(FirmwareGuestPatchResolution.conflictingBluetoothTransportPatches(enabled: [hci]).isEmpty)
+        #expect(FirmwareGuestPatchResolution.conflictingBluetoothTransportPatches(enabled: [virtual]).isEmpty)
+        #expect(FirmwareGuestPatchResolution.conflictingBluetoothTransportPatches(enabled: []).isEmpty)
+    }
+
+    @Test func `recorded plan reconciles with allow and block of the Bluetooth transport patch`() throws {
+        let hci = FirmwareGuestSystemPatchSet.bluetoothHCITransport
+        let preset = FirmwarePatchSetCatalog.standardPreset
+        let base = "26.6.2", cloud = "26.4"
+        let recorded = try VPhonePatchPlan.resolve(
+            preset: preset, patchSets: FirmwarePatchSetCatalog.bundled,
+            iOSBase: VPhoneVersion(base), cloudOS: VPhoneVersion(cloud),
+        ).enabled
+        #expect(!recorded.contains(hci))
+        let allowed = FirmwareGuestPatchResolution.effectiveEnabled(
+            preset: preset, planEnabled: recorded, iOSBaseVersion: base, cloudOSVersion: cloud,
+            blocked: [], allowed: [hci],
+        )
+        #expect(allowed?.contains(hci) == true)
+        let withHCI = recorded.union([hci])
+        let blocked = FirmwareGuestPatchResolution.effectiveEnabled(
+            preset: preset, planEnabled: withHCI, iOSBaseVersion: base, cloudOSVersion: cloud,
+            blocked: [hci], allowed: [],
+        )
+        #expect(blocked?.contains(hci) == false)
+        let untouched = FirmwareGuestPatchResolution.effectiveEnabled(
+            preset: preset, planEnabled: recorded, iOSBaseVersion: base, cloudOSVersion: cloud,
+            blocked: [], allowed: [],
+        )
+        #expect(untouched == recorded)
+    }
+
+    @Test func `Bluetooth transport selection refuses a conflict and a non-iPhone guest with exact text`() {
+        let hci = FirmwareGuestSystemPatchSet.bluetoothHCITransport
+        let virtual = FirmwareGuestSystemPatchSet.virtualBluetooth
+        do {
+            try FirmwareGuestPatchResolution.requireBluetoothTransportSelection(enabled: [hci, virtual], isIPhone: true)
+            Issue.record("expected the conflict error")
+        } catch let error as CustomFirmwareBluetoothTransportError {
+            guard case .conflict = error else { Issue.record("wrong case \(error)"); return }
+            #expect(error.description == "The Bluetooth HCI transport patch cannot be selected with these guest patches: system-bluetoothd-cfw-btvc_le_connection, system-bluetoothd-exp-hci_transport; block one of them with `fw set-patches`.")
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
+        do {
+            try FirmwareGuestPatchResolution.requireBluetoothTransportSelection(enabled: [hci], isIPhone: false)
+            Issue.record("expected the family error")
+        } catch let error as CustomFirmwareBluetoothTransportError {
+            guard case .family = error else { Issue.record("wrong case \(error)"); return }
+            #expect(error.description == "The Bluetooth HCI transport patch requires an iPhone guest; use an iPhone guest or remove the allow for this guest.")
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
+        #expect(throws: Never.self) {
+            try FirmwareGuestPatchResolution.requireBluetoothTransportSelection(enabled: [hci], isIPhone: true)
+            try FirmwareGuestPatchResolution.requireBluetoothTransportSelection(enabled: [], isIPhone: false)
+        }
+    }
+
+    @Test func `Bluetooth transport turned off after being live needs a backup`() {
+        do {
+            try FirmwareGuestPatchResolution.requireBluetoothTransportBackup(previouslyLive: true, backupPresent: false)
+            Issue.record("expected the no-backup error")
+        } catch let error as CustomFirmwareBluetoothTransportError {
+            guard case .noBackup = error else { Issue.record("wrong case \(error)"); return }
+            #expect(error.description == "The Bluetooth HCI transport patch has no bluetoothd backup; cannot safely restore it; re-run the install or restore the VM disk from a backup.")
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
+        #expect(throws: Never.self) {
+            try FirmwareGuestPatchResolution.requireBluetoothTransportBackup(previouslyLive: true, backupPresent: true)
+            try FirmwareGuestPatchResolution.requireBluetoothTransportBackup(previouslyLive: false, backupPresent: false)
+            try FirmwareGuestPatchResolution.requireBluetoothTransportBackup(previouslyLive: false, backupPresent: true)
+        }
     }
 
     @Test func `HomePod welcome requires every selected runtime prerequisite but opt out is independent`() throws {

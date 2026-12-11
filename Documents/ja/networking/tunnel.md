@@ -46,6 +46,54 @@ Launchpad では、マシンの Settings… の Network セクションで `tunn
 
 プロキシアプリでは、ゲストはマシンの名前が付いた独立したクライアントとして表示され、アプリのルールがほかのアプリと同じように適用されます。
 
+## ゲストの TCP を SOCKS5 プロキシ経由にする
+
+`tunnel` モードでは、ゲストの TCP を SOCKS5 プロキシ経由で送ることもできます。これにより、Mac 上のツールでゲストの接続を観察したりフィルタリングしたりできます。マシンを停止してから次を実行します。
+
+```sh
+vphone-cli vm config <name> --intercept socks5://host:1080
+```
+
+これは `tunnel` モードでのみ有効で、次回の起動時に反映されます。ゲストの各 TCP 接続は、本来の宛先への SOCKS5 CONNECT を使ってプロキシ経由で開かれます。ゲートウェイ宛ての通信は引き続き Mac のループバック（`127.0.0.1`）へ直接接続され、プロキシを経由しません。
+
+QUIC はプロキシが扱わない UDP 上で動くため、QUIC アプリはプロキシを迂回してしまいます。`--intercept-block-quic` を追加するとゲストのポート 443 宛て UDP を破棄し、こうしたアプリをプロキシが扱える TCP にフォールバックさせられます。
+
+```sh
+vphone-cli vm config <name> --intercept socks5://host:1080 --intercept-block-quic
+```
+
+`vphone-cli vm info <name>` は、有効なプロキシと QUIC ブロックが有効かどうかを表示します。パスワードはここでも、`vm info --json` と `vm list --json` でも伏せられます。`--no-intercept` はプロキシを外しますが、QUIC ブロックは有効のままです。無効にするには `--no-intercept-block-quic` を使います。
+
+### UDP と DNS
+
+既定ではゲストの UDP はプロキシを経由しません。`--intercept-udp` を追加すると、SOCKS5 UDP ASSOCIATE でプロキシ経由になります。プロキシがこのコマンドに対応している必要があります。ゲストの DNS は、`--intercept-dns <ipv4>` を併せて指定しない限り Mac のリゾルバーを使います。指定すると、DNS はプロキシ経由でそのリゾルバーに送られます。
+
+```sh
+vphone-cli vm config <name> --intercept socks5://host:1080 --intercept-udp --intercept-dns 1.1.1.1
+```
+
+どちらのフラグも `tunnel` モードで `--intercept` が必要です。ゲストの UDP フロー 1 つにつき、プロキシのアソシエーションを 1 つ使います。フェイルクローズで動作し、プロキシがアソシエーションを拒否した場合や到達できない場合、データグラムは破棄され、直接ソケットで送られることはありません。有効な場合、`vphone-cli vm info <name>` に `udp` と `dns <ip>` が表示されます。無効にするには `--no-intercept-udp` と `--no-intercept-dns` を使います。`--no-intercept` は両方も解除します。
+
+2.17.2 より古い bundle は `intercept` を無視してゲストを直接接続するため、ゲストの通信はエラーなしでプロキシを迂回します。そうした bundle の `vm config` は、保存時にこの設定を VM マニフェストから削除します。インターセプトを使うマシンでは 2.17.2 以降を使ってください。
+
+### 認証情報
+
+ユーザー名とパスワードが必要なプロキシは、それらを URL で受け取ります。パスワードをそのままコマンドラインに書かないでください。`ps` から見え、シェルの履歴にも残り、ディスク上の VM マニフェストにも平文で保存されます。代わりに、`vphone-cli` が VM の起動ごとに解決する、シングルクォートで囲んだ `${env:NAME}` トークンで環境から読み込みます。
+
+```sh
+vphone-cli vm config <name> --intercept 'socks5://user:${env:PROXY_PASS}@host:1080'
+```
+
+`vm config` はトークンを保存するだけです。変数は VM を起動するプロセスの環境から読み込まれるため、`vm config` ではなく `vm launch` に設定してください。パスワードを直接入力するとシェルの履歴に残るため、キーチェーンから取り出します。
+
+```sh
+PROXY_PASS="$(security find-generic-password -s <item> -w)" vphone-cli vm launch <name>
+```
+
+シングルクォートはシェルによるトークン展開を防ぐため、パスワードはコマンドラインにもマニフェストにも残りません。
+
+Launchpad から起動した VM には Launchpad の環境が渡され、この変数はありません。その場合トークンは未定義となり、インターセプトはフェイルクローズします。変数を持つプロセスから VM を起動し直すまで、ゲストの TCP はリセットされます。
+
 ## 制限
 
 - **IPv4 のみ。** ゲストには IPv6 アドレスが割り当てられず、IPv6 の通信は破棄されます。

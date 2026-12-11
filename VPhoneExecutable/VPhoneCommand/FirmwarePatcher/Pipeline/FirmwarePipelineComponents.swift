@@ -74,25 +74,32 @@ extension FirmwarePipeline {
             guard let plan else { return true }
             return plan.declarations.contains { $0.target == .firmware(component) && plan.isEnabled($0.identifier) }
         }
-        // Whether the plan turns on any patch from the two kernel sets. `minimal`
-        // names them so a machine can turn some on, but selects none itself; its
-        // kernel stays stock, and the kernel patchers would only log every site
-        // they skipped. (The research board's kext mix targets the kernelcache
-        // too, so it is not enough to ask about the target.)
-        let patchesKernel = plan.map { plan in
-            plan.patchSets
-                .filter { [FirmwareKernelBasePatchSet.identifier, FirmwareKernelCustomFirmwarePatchSet.identifier].contains($0.identifier) }
-                .contains { set in set.patches.contains { plan.isEnabled($0.identifier) } }
-        } ?? true
-        let includeKernelBase = includesSet(FirmwareKernelBasePatchSet.identifier) && patchesKernel
-        let includeKernelCustomFirmware = includesSet(FirmwareKernelCustomFirmwarePatchSet.identifier) && patchesKernel
+        // Whether the plan turns on any applicable patch from each kernel set.
+        // `minimal` names both so a machine can turn some on, and keeps plain
+        // `arm64e` guests on a stock kernel (`kernel-boot-arm64e_x1` is marked
+        // not-applicable there). (The research board's kext mix targets the
+        // kernelcache too, so it is not enough to ask about the target.)
+        func patchesKernelSet(_ manifest: VPhonePatchSetManifest) -> Bool {
+            guard includesSet(manifest.identifier) else { return false }
+            guard let plan else { return true }
+            return manifest.patches.contains {
+                plan.isEnabled($0.identifier) && !notApplicablePatches.contains($0.identifier)
+            }
+        }
+        let includeKernelBase = patchesKernelSet(FirmwareKernelBasePatchSet.manifest)
+        let includeKernelCustomFirmware = patchesKernelSet(FirmwareKernelCustomFirmwarePatchSet.manifest)
         let includeDeviceTree = includesSet(FirmwareDeviceTreePatchSet.identifier)
 
         // A guest that presents its board boots a device tree of its own (7b),
-        // and an iPad needs LLB to give it the iPad's display scale (4).
+        // and an iPad needs LLB to give it the iPad's display scale (4). So
+        // does an XS Max prepared with its board target type, which is
+        // presented as nothing else. The manifest `fw prepare` wrote decides:
+        // the trees are patched apart only when restore installs the split one,
+        // whatever preset patches them now.
         let guestDevice = readGuestDevice(restoreDir)
         let guestTreeURL = restoreDir.appending(path: FirmwareManifest.guestDeviceTreePath)
-        let hasGuestTree = guestDevice.presentsBoard && FileManager.default.fileExists(atPath: guestTreeURL.path)
+        let hasGuestTree = FileManager.default.fileExists(atPath: guestTreeURL.path)
+            && (FirmwareManifest.installsGuestDeviceTree(restoreDir: restoreDir) ?? guestDevice.presentsBoard)
         let boardTreeURL = restoreDir.appending(path: guestDevice.boardDeviceTreePath)
 
         // Whether the plan turned a patch on. Without a plan, fall back to the
@@ -404,6 +411,7 @@ extension FirmwarePipeline {
                         applyParavirtUserClients: applyParavirtUserClients,
                         applyParavirtTask3: isEnabled(FirmwarePatchSetCatalog.paravirtTask3Patch, fallback: false),
                         applyParavirtGLES: isEnabled(FirmwarePatchSetCatalog.paravirtGLESPatch, fallback: false),
+                        applyVirtioBalloon: isEnabled(FirmwarePatchSetCatalog.virtioBalloonPatch, fallback: false),
                         includeBase: includeKernelBase,
                         includeCustomFirmware: includeKernelCustomFirmware,
                         includeHypervisor: includeHypervisor,
@@ -479,7 +487,10 @@ extension FirmwarePipeline {
                         // Read through the originals stash, which keeps a copy: the
                         // restore tree goes once the VM boots, and `cfw install` and
                         // the environment update take the board's audio node from it.
-                        sourceTree: self.loader.load(from: self.pristineInput(for: boardTreeURL).url),
+                        // An XS Max only borrows values from it, and has a fallback
+                        // from its board's name when the tree is missing.
+                        sourceTree: guestDevice.presentsBoard || self.hasPristineInput(for: boardTreeURL)
+                            ? self.loader.load(from: self.pristineInput(for: boardTreeURL).url) : nil,
                     )
                     p.gate = gate
                     p.convertsResearchBoard = convertsResearchBoard
@@ -599,6 +610,7 @@ extension FirmwarePipeline {
         applyParavirtUserClients: Bool,
         applyParavirtTask3: Bool,
         applyParavirtGLES: Bool,
+        applyVirtioBalloon: Bool,
         includeBase: Bool,
         includeCustomFirmware: Bool,
         includeHypervisor: Bool,
@@ -624,6 +636,7 @@ extension FirmwarePipeline {
                 p.applyParavirtUserClients = applyParavirtUserClients
                 p.applyParavirtTask3 = applyParavirtTask3
                 p.applyParavirtGLES = applyParavirtGLES
+                p.applyVirtioBalloon = applyVirtioBalloon
                 p.gate = gate
                 return p
             }

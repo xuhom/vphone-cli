@@ -149,6 +149,21 @@ enum VPhoneFirmwarePreparer {
         guard let plan = try pipeline.resolvePlan(iOSBase: VPhoneVersion(ota?.version ?? phone.version), cloudOS: VPhoneVersion(cloud.version)) else {
             throw ValidationError("Patch preset '\(selection.presetIdentifier)' did not resolve.")
         }
+        if let refusal = FirmwareRestoreImagePatchSet.hostRefusal(
+            plan: plan,
+            device: device,
+        ) {
+            throw ValidationError(refusal)
+        }
+        if let refusal = FirmwareRestoreImagePatchSet.cloudOSRefusal(
+            plan: plan,
+            family: device.family,
+            iOSBase: VPhoneVersion(ota?.version ?? phone.version),
+            cloudOS: VPhoneVersion(cloud.version),
+            device: device,
+        ) {
+            throw ValidationError(refusal)
+        }
 
         let name = restored.restoreTreeName(version: phone.version, build: phone.build)
         let destination = bundle.url.appendingPathComponent(name)
@@ -176,7 +191,13 @@ enum VPhoneFirmwarePreparer {
         try mergeCloudOS(from: cloudTree, into: phoneTree)
         let originalManifest = phoneTree.appendingPathComponent("BuildManifest.plist")
         try clone(originalManifest, to: phoneTree.appendingPathComponent("iPhone-BuildManifest.plist"))
-        try FirmwareManifest.generate(iPhoneDir: phoneTree, cloudOSDir: cloudTree, device: restored, verbose: true)
+        try FirmwareManifest.generate(
+            iPhoneDir: phoneTree,
+            cloudOSDir: cloudTree,
+            device: restored,
+            boardTargetType: plan.isEnabled(FirmwareDeviceTreePatchSet.boardTargetType),
+            verbose: true,
+        )
         // A cloudOS without vphone600 components restores the research board's,
         // whose kernelcache `fw patch` rebuilds from a recipe.
         if FirmwarePipeline.researchBoardStandsIn(restoreDir: phoneTree) {

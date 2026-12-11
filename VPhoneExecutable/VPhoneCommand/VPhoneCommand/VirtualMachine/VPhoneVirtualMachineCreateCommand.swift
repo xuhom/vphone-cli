@@ -36,8 +36,8 @@ struct VPhoneVirtualMachineCreateCommand: ParsableCommand {
         slimming live side by side. A template never keeps the restore tree: --keep-artifacts \
         keeps it only with --no-template.
 
-        --cpu, --memory, --network and --unlock-at-startup are set on the new VM, whichever way \
-        it is made.
+        --cpu, --memory, --network, --unlock-at-startup and --hardware-bluetooth are set on the new \
+        VM, whichever way it is made.
         """,
     )
 
@@ -77,6 +77,7 @@ struct VPhoneVirtualMachineCreateCommand: ParsableCommand {
     var network: String?
     @Option(name: .long, help: "Unlock the guest when it starts: on | off (default)")
     var unlockAtStartup: String?
+    @Flag(name: .long, help: "Give the guest a USB Bluetooth dongle from the Mac at boot") var hardwareBluetooth = false
     @Option(help: ArgumentHelp("Clone the VM from this template (vm template list)", valueName: "id"))
     var template: String?
     @Flag(help: "Build the VM on its own, with SEP and Data volume keys of its own, instead of from a template")
@@ -138,27 +139,8 @@ struct VPhoneVirtualMachineCreateCommand: ParsableCommand {
         try VPhonePatchPresetStore.resolve(preset ?? defaultPreset)
     }
 
-    /// An Apple TV takes the TV preset; one whose userland comes from an OTA
-    /// takes the arm64e one, with the GPU driver and the userland swap. An
-    /// Apple Watch takes the watch preset, an iPhone XS Max `minimal`, the preset
-    /// checked on every iOS 18 release (`standard` is checked on 18.6).
     private var defaultPreset: String {
-        switch selectedGuest {
-        case let guest? where guest.family == .appleTV:
-            guest.restoreBase == nil ? VPhonePatchPreset.tvOSIdentifier : VPhonePatchPreset.tvOS4KIdentifier
-        case let guest? where guest.family == .homeView:
-            VPhonePatchPreset.homeViewIdentifier
-        case let guest? where guest.family == .homePod:
-            VPhonePatchPreset.homePodMiniIdentifier
-        case let guest? where guest.family == .watch:
-            VPhonePatchPreset.watchOSIdentifier
-        case let guest? where guest.family == .vision:
-            VPhonePatchPreset.visionOSIdentifier
-        case let guest? where guest.notchedArtworkSubtype != nil:
-            VPhonePatchPreset.minimalIdentifier
-        default:
-            VPhonePatchPreset.standardIdentifier
-        }
+        VPhoneGuestDevice.defaultPresetIdentifier(for: selectedGuest)
     }
 
     mutating func validate() throws {
@@ -323,6 +305,7 @@ struct VPhoneVirtualMachineCreateCommand: ParsableCommand {
             diskSizeGB: diskSize ?? 64,
             networkMode: networkMode,
             unlocksAtStartup: unlocks,
+            hardwareBluetooth: hardwareBluetooth ? true : nil,
             verbosity: VPhoneVerbosity(count: verboseCount),
             keepArtifacts: keepArtifacts,
             template: templateUse,
@@ -336,5 +319,8 @@ struct VPhoneVirtualMachineCreateCommand: ParsableCommand {
             bootstrapLayout: bootstrap,
             slimming: slimming.resolve(),
         ))
+        if let created = try? lib.library.bundle(named: name) {
+            VPhonePatchPresetStore.warnOnBluetoothMismatch(created)
+        }
     }
 }

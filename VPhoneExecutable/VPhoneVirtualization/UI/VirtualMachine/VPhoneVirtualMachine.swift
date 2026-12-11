@@ -1,5 +1,6 @@
 import Dynamic
 import Foundation
+import os
 import Virtualization
 import VPhoneCoreKit
 
@@ -9,17 +10,29 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
     let virtualMachine: VZVirtualMachine
     /// The configuration actually used by this VM, rather than a pending preference.
     let usesHardwareKeyboard: Bool
+    /// Guest RAM and vCPUs as the VM was configured with them.
+    let memorySize: UInt64
+    let cpuCount: Int
     /// The manifest's unlock-at-startup setting as the VM started with it.
     let unlocksAtStartup: Bool
     /// The manifest's Sync Host Location setting as the VM started with it.
     let syncsHostLocation: Bool
     /// The manifest's developer tunnel setting as the VM started with it.
     let holdsDeveloperTunnel: Bool
+    /// The manifest's hardware Bluetooth setting as the VM started with it.
+    let usesHardwareBluetooth: Bool
+    /// The manifest's Bluetooth capture setting as the VM started with it.
+    let capturesBluetooth: Bool
+    /// The manifest's camera sources as the VM started with them.
+    let cameraSources: [VPhoneCameraSource]
     /// ECID hex string resolved from machineIdentifier (e.g. "0x0012345678ABCDEF").
     let ecidHex: String?
     /// The guest's UDID as CoreDevice lists it, from the ECID; nil when that is unknown.
     let udid: String?
     private nonisolated let shaderCache: VPhoneShaderCache.Session?
+    /// Bound `vphone.sock` path to unlink before `guestDidStop` / `didStopWithError`
+    /// calls `exit(_:)`, which bypasses `applicationWillTerminate`.
+    private nonisolated let controlSocketPath = OSAllocatedUnfairLock<String?>(initialState: nil)
     /// Read handle for VM serial output.
     private var serialOutputReadHandle: FileHandle?
     private var serialInputSource: DispatchSourceRead?
@@ -34,6 +47,21 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
     /// The attachment the VM booted with, put back by `setNetworkLink(up: true)`
     /// after a runtime change.
     private var bootAttachment: VZNetworkDeviceAttachment?
+    /// Host-side VirtIO memory balloon (`VZCustomVirtioDevice`, deviceID = 5)
+    /// when the guest kernel carries `kernel-cfw-virtio_balloon`.
+    private(set) var memoryBalloon: VPhoneVirtioMemoryBalloonDevice?
+    /// Paused with `pause()`, from the menu, `vphone.sock` or `vm pause`. A
+    /// memory dump's own short pause does not count. True from the moment
+    /// `pause()` is called.
+    private(set) var isPaused = false
+    /// When `pause()` last stopped the guest, for the log line at the resume.
+    private var pausedSince: Date?
+    /// A pause or resume is on its way through Virtualization.
+    private var isChangingPause = false
+    /// Run by `pause()` while the guest still answers: lets go of keys and
+    /// buttons held through vphoned, whose release would be refused while
+    /// paused and leave them held in the guest after the resume.
+    var releasesHeldInputBeforePause: (@MainActor () async -> Void)?
 
     struct Options {
         var configURL: URL
@@ -42,6 +70,7 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         var diskURL: URL
         var cpuCount: Int = 8
         var memorySize: UInt64 = 8 * 1024 * 1024 * 1024
+        var minimumMemorySize: UInt64?
         var sepStorageURL: URL
         var sepRomURL: URL?
         var screenWidth: Int = 1290
@@ -49,6 +78,7 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         var screenPPI: Int = 460
         var screenScale: Double = 3.0
         var kernelDebugPort: Int?
+        var isDFU = false
         /// The guest runs iPadOS: Esc is a key there, not the back gesture.
         var isPadGuest = false
         /// iPhone Duo has a distinct cover silhouette.
@@ -61,6 +91,8 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         /// The guest runs watchOS: its side button is a key of its own (consumer
         /// Help), apart from the crown (Home) and the power key.
         var isWatchGuest = false
+        var isVisionOSGuest = false
+        var restoredVisionOSVersion: String?
         /// The guest is a foldable whose panel is sized per posture at boot;
         /// its window persists the position for the next start.
         var isFoldableGuest = false
@@ -220,8 +252,16 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         let attachment = try VPhoneDiskAttachment.make(url: options.diskURL, readOnly: false)
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
 
-        // Network (mode, MAC, address and forwards from the bundle manifest)
-        let plan = try VPhoneNetworking.plan(manifest.networkConfig)
+        // Network (mode, MAC, address and forwards from the bundle manifest).
+        // The bundle name and predicted UDID feed `${vm.name}`/`${vm.id}` tokens
+        // in a SOCKS `intercept` spec, substituted when the tunnel starts.
+        let bundleURL = options.configURL.deletingLastPathComponent()
+        let bundle = VPhoneBundle(url: bundleURL, manifest: manifest)
+        let plan = try VPhoneNetworking.plan(
+            manifest.networkConfig,
+            vmName: bundleURL.deletingPathExtension().lastPathComponent,
+            vmID: VPhoneRestoreOperations.resolveUDID(bundle: bundle),
+        )
         let network = try VPhoneNetworking.makeNetworkDevice(plan)
         config.networkDevices = network.configuration.map { [$0] } ?? []
         networkPlan = plan
@@ -289,12 +329,46 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         unlocksAtStartup = manifest.unlocksScreenAtStartup
         syncsHostLocation = manifest.sharesHostLocation
         holdsDeveloperTunnel = manifest.keepsDeveloperTunnelOpen
+        usesHardwareBluetooth = manifest.usesHardwareBluetooth
+        capturesBluetooth = manifest.capturesBluetooth
+        cameraSources = manifest.cameraSources ?? []
         usesHardwareKeyboard = manifest.usesHardwareKeyboard
         config.keyboards = usesHardwareKeyboard ? [VZUSBKeyboardConfiguration()] : []
         print("[vphone] Hardware keyboard: \(usesHardwareKeyboard ? "enabled" : "disabled")")
 
         // Vsock (host <-> guest control channel, no IP/TCP involved)
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+
+        // VirtIO memory balloon (attached only when PatchReceipt.plist confirms
+        // `kernel-cfw-virtio_balloon` is installed, so unpatched stock kernels
+        // never hit AppleVirtIOBalloonMemory's 4K/16K page-ratio bug).
+        if !options.isDFU,
+           !options.usesTVOS,
+           !options.isVisionOSGuest,
+           !options.isWatchGuest,
+           VPhoneVirtioMemoryBalloonDevice.bundleSupportsPatchedBalloon(at: bundleURL),
+           let balloon = VPhoneVirtioMemoryBalloonDevice(
+               memorySizeBytes: config.memorySize,
+               initialMinimumMemoryBytes: options.minimumMemorySize,
+           ),
+           let balloonCfg = balloon.makeConfiguration(),
+           VPhoneVirtioMemoryBalloonDevice.attach(configuration: balloonCfg, to: config)
+        {
+            memoryBalloon = balloon
+            if let floor = options.minimumMemorySize {
+                print(
+                    "[vphone] VirtIO memory balloon configured (elastic floor \(floor / (1024 * 1024)) MB, "
+                        + "burst max \(config.memorySize / (1024 * 1024)) MB)",
+                )
+            } else {
+                print("[vphone] VirtIO memory balloon configured (on-demand host pressure reclaim)")
+            }
+        } else if options.minimumMemorySize != nil, !options.isDFU {
+            print(
+                "[vphone] VirtIO memory balloon inactive: run `vphone-cli cfw update-kernel` on this VM "
+                    + "to install \(VPhoneVirtioMemoryBalloonDevice.kernelPatchIdentifier)",
+            )
+        }
 
         // Power source (synthetic battery - guest sees full charge, charging)
         let source = Dynamic._VZMacSyntheticBatterySource()
@@ -342,6 +416,8 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         try config.validate()
         print("[vphone] Configuration validated")
 
+        memorySize = config.memorySize
+        cpuCount = config.cpuCount
         virtualMachine = VZVirtualMachine(configuration: config)
         bootAttachment = virtualMachine.networkDevices.first?.attachment
         super.init()
@@ -363,6 +439,7 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
 
     /// Cancel serial forwarding before another VM takes the same host stdin.
     func stopHostDevices() {
+        memoryBalloon?.stopMonitoring()
         finishShaderCache()
         serialInputSource?.cancel()
         serialInputSource = nil
@@ -480,6 +557,146 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         print("[vphone] Network link \(up ? "up" : "down")")
     }
 
+    // MARK: - Memory Balloon
+
+    enum BalloonUnavailableError: LocalizedError, CustomStringConvertible {
+        case notConfigured(UInt64)
+
+        var errorDescription: String? {
+            switch self {
+            case let .notConfigured(memBytes):
+                "VirtIO memory balloon is not active on this VM (max \(memBytes / (1024 * 1024)) MB; "
+                    + "run `vphone-cli cfw update-kernel` to install \(VPhoneVirtioMemoryBalloonDevice.kernelPatchIdentifier))."
+            }
+        }
+
+        var description: String { errorDescription ?? "VirtIO memory balloon unavailable" }
+    }
+
+    var balloonStatus: [String: Any] {
+        if let memoryBalloon {
+            return memoryBalloon.statusDictionary
+        }
+        return [
+            "supported": false,
+            "driver_ready": false,
+            "memory_mb": Int(memorySize / (1024 * 1024)),
+            "reason": "kernel-cfw-virtio_balloon not present in PatchReceipt.plist (run `vphone-cli cfw update-kernel`)",
+        ]
+    }
+
+    func applyBalloonControl(
+        targetMB: Int?,
+        minMB: Int?,
+        clearMin: Bool,
+        auto: Bool?,
+        reclaimNow: Bool,
+    ) async throws -> [String: Any] {
+        guard let memoryBalloon else {
+            throw BalloonUnavailableError.notConfigured(memorySize)
+        }
+        return try await memoryBalloon.applyControlRequest(
+            targetMB: targetMB,
+            minMB: minMB,
+            clearMin: clearMin,
+            auto: auto,
+            reclaimNow: reclaimNow,
+        )
+    }
+
+    // MARK: - Pause
+
+    /// Posted with the VM as object whenever `isPaused` changes: as `pause()`
+    /// starts, and once `resume()` has let the guest run.
+    static let pauseDidChangeNotification = Notification.Name("VPhoneVirtualMachinePauseDidChange")
+
+    enum PauseError: LocalizedError, CustomStringConvertible {
+        case notRunning
+        case busy
+        case memoryDump
+
+        var errorDescription: String? {
+            switch self {
+            case .notRunning: "The guest is not running, so it cannot be paused."
+            case .busy: "The guest is already being paused or resumed."
+            case .memoryDump: "A memory dump of this machine is being saved. Try again once it has finished."
+            }
+        }
+
+        var description: String { errorDescription ?? "pause failed" }
+    }
+
+    /// Stops every vCPU and the guest's devices through Virtualization, as
+    /// the core writer does for a memory dump; nothing in the guest runs
+    /// until `resume()`. Its clocks stand still too, so no watchdog sees the
+    /// time go by. Pausing a paused guest does nothing.
+    func pause() async throws {
+        // Checked first: `isPaused` is already set while a pause is on its way.
+        guard !isChangingPause else { throw PauseError.busy }
+        guard !isPaused else { return }
+        guard !VPhoneMemoryDump.isSaving(virtualMachine) else { throw PauseError.memoryDump }
+        guard virtualMachine.state == .running, virtualMachine.canPause else { throw PauseError.notRunning }
+        isChangingPause = true
+        defer { isChangingPause = false }
+        await releasesHeldInputBeforePause?()
+        guard virtualMachine.state == .running, virtualMachine.canPause else { throw PauseError.notRunning }
+        // Guest requests are refused from here, before the vCPUs stop: one
+        // sent in between would wait out the whole pause.
+        isPaused = true
+        NotificationCenter.default.post(name: Self.pauseDidChangeNotification, object: self)
+        nonisolated(unsafe) let vm = virtualMachine
+        do {
+            try await vm.pause()
+        } catch {
+            isPaused = false
+            NotificationCenter.default.post(name: Self.pauseDidChangeNotification, object: self)
+            throw error
+        }
+        pausedSince = Date()
+        print("[vphone] Guest paused")
+    }
+
+    /// Lets a guest paused with `pause()` run on where it stopped. Resuming
+    /// a guest that runs does nothing.
+    func resume() async throws {
+        guard !isChangingPause else { throw PauseError.busy }
+        guard isPaused else { return }
+        guard !VPhoneMemoryDump.isSaving(virtualMachine) else { throw PauseError.memoryDump }
+        isChangingPause = true
+        defer { isChangingPause = false }
+        nonisolated(unsafe) let vm = virtualMachine
+        try await vm.resume()
+        isPaused = false
+        let seconds = pausedSince.map { Date().timeIntervalSince($0) } ?? 0
+        pausedSince = nil
+        print(String(format: "[vphone] Guest resumed after %.1f s", seconds))
+        NotificationCenter.default.post(name: Self.pauseDidChangeNotification, object: self)
+        NotificationCenter.default.post(name: VPhoneMemoryDump.guestResumedNotification, object: nil)
+    }
+
+    /// `resume()` for a stop, restart or shutdown that needs the guest to
+    /// answer: a pause or resume on its way, or a memory dump, is waited for
+    /// first instead of refused. A dump is not cut short by the stop that
+    /// follows: the guest cannot shut down while the core writer holds it.
+    func resumeWhenSettled() async throws {
+        if VPhoneMemoryDump.isSaving(virtualMachine) {
+            print("[vphone] Waiting for the memory dump to finish")
+        }
+        while isChangingPause || VPhoneMemoryDump.isSaving(virtualMachine) {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try await resume()
+    }
+
+    /// `pause` and `resume` as the control socket reports them.
+    var pauseStatus: [String: Any] {
+        var status: [String: Any] = ["paused": isPaused]
+        if let pausedSince {
+            status["paused_seconds"] = VPhoneMemoryDump.tenths(Date().timeIntervalSince(pausedSince))
+        }
+        return status
+    }
+
     static func describe(_ plan: VPhoneNetworkPlan) -> String {
         var parts = switch plan.attachment {
         case .none: ["none"]
@@ -533,27 +750,37 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
             print("[vphone] VM started - booting normally")
         }
 
-        // Print auto-assigned debug stub port after VM starts (private API, macOS 26+ only)
-        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 {
-            if let debugStub = Dynamic(vm)._configuration._debugStub.asAnyObject {
-                if let port = Dynamic(debugStub).port.asInt, port > 0 {
-                    print("[vphone] Kernel GDB debug stub listening on tcp://127.0.0.1:\(port)")
-                }
-            }
-        } else {
-            print("[vphone] Kernel GDB debug stub port query requires macOS 26+, skipped")
+        // The port the debug stub listens on, also when the system assigned it.
+        if let port = VPhoneGuestDebugStub.port(of: vm) {
+            print("[vphone] Kernel GDB debug stub listening on tcp://127.0.0.1:\(port)")
         }
     }
 
     // MARK: - Delegate
 
+    nonisolated func setControlSocketPath(_ path: String?) {
+        controlSocketPath.withLock { $0 = path }
+    }
+
+    private nonisolated func unlinkControlSocket() {
+        let path = controlSocketPath.withLock { path -> String? in
+            defer { path = nil }
+            return path
+        }
+        if let path {
+            _ = unlink(path)
+        }
+    }
+
     nonisolated func guestDidStop(_: VZVirtualMachine) {
+        unlinkControlSocket()
         finishShaderCache()
         print("[vphone] Guest stopped")
         exit(EXIT_SUCCESS)
     }
 
     nonisolated func virtualMachine(_: VZVirtualMachine, didStopWithError error: Error) {
+        unlinkControlSocket()
         finishShaderCache()
         print("[vphone] Stopped with error: \(error)")
         exit(EXIT_FAILURE)

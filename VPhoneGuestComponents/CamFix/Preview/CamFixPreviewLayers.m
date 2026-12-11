@@ -57,58 +57,62 @@ static void cfx_pump_preview_once(void) {
     cfx_tap_clear();
     return;
   }
-  CGImageRef img = NULL;
-  // Preferred: the sample the capture graph just delivered.
+  // Preferred: the sample the capture graph just delivered. The graph runs
+  // the camera the daemon drives, so its sample serves every layer.
+  CGImageRef tapImg = NULL;
   CMSampleBufferRef sb = cfx_tap_fetch_fresh();
   if (sb) {
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
-    if (pb) img = vcc_cgimage_from_pixel_buffer(pb);
+    if (pb) tapImg = vcc_cgimage_from_pixel_buffer(pb);
     CFRelease(sb);
   }
-  // Bootstrap fallback: no graph yet, straight from the shm frame.
-  if (!img) img = cfx_build_cgimage_from_shm();
-  if (!img) return;
-  static dispatch_once_t firstFrame;
-  dispatch_once(&firstFrame, ^{
-    cfxlog(@"[preview] first frame %zux%zu to %lu layer(s)",
-           CGImageGetWidth(img), CGImageGetHeight(img),
-           (unsigned long)layers.count);
-  });
+  // Bootstrap fallback: no graph yet, straight from the shm frame of the
+  // layer's camera, built at most once per camera this tick.
+  CGImageRef camImg[VPHONE_VCAM_CAMERA_COUNT] = {NULL};
+  BOOL built[VPHONE_VCAM_CAMERA_COUNT] = {NO};
+  NSMutableArray *targets = [NSMutableArray arrayWithCapacity:layers.count];
+  NSMutableArray *images = [NSMutableArray arrayWithCapacity:layers.count];
+  for (AVCaptureVideoPreviewLayer *layer in layers) {
+    CGImageRef img = tapImg;
+    if (!img) {
+      AVCaptureSession *session = nil;
+      @try { session = layer.session; } @catch (NSException *e) {}
+      int cam = session ? cfx_session_vcam_index(session) : 0;
+      if (cam < 0) cam = 0;
+      if (!built[cam]) {
+        camImg[cam] = cfx_build_cgimage_from_shm(cam);
+        built[cam] = YES;
+      }
+      img = camImg[cam];
+    }
+    if (!img) continue;
+    [targets addObject:layer];
+    [images addObject:(__bridge id)img];
+  }
+  if (tapImg) CGImageRelease(tapImg);
+  for (int i = 0; i < VPHONE_VCAM_CAMERA_COUNT; i++) {
+    if (camImg[i]) CGImageRelease(camImg[i]);
+  }
+  if (targets.count == 0) return;
   dispatch_async(dispatch_get_main_queue(), ^{
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    for (CALayer *layer in layers) {
-      // AVFoundation owns the preview layer's backing store. A normal child
-      // layer keeps our fallback image separate from its empty camera surface.
+    for (NSUInteger i = 0; i < targets.count; i++) {
+      CALayer *layer = targets[i];
+      // The native preview owns its backing store; keep the fallback on a child.
       CALayer *surface = objc_getAssociatedObject(layer, &cfx_preview_surface_key);
       if (!surface) {
         surface = [CALayer layer];
-        surface.name = @"com.vphone.camfix.preview";
         surface.zPosition = 1;
-        objc_setAssociatedObject(layer, &cfx_preview_surface_key, surface,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        surface.contentsGravity = kCAGravityResizeAspectFill;
+        surface.masksToBounds = YES;
+        objc_setAssociatedObject(layer, &cfx_preview_surface_key, surface, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [layer addSublayer:surface];
-        cfxlog(@"[preview] surface parent=%@ bounds=(%g,%g,%g,%g) hidden=%d opacity=%g super=%@",
-               NSStringFromClass(layer.class), layer.bounds.origin.x, layer.bounds.origin.y,
-               layer.bounds.size.width, layer.bounds.size.height,
-               layer.hidden, layer.opacity, NSStringFromClass(layer.superlayer.class));
       }
       surface.frame = layer.bounds;
-      surface.contents = (__bridge id)img;
-      // Center-crop the landscape source into the portrait preview,
-      // filling its height without stretching the image.
-      surface.contentsGravity = kCAGravityResizeAspectFill;
-      surface.contentsRect = CGRectMake(0, 0, 1, 1);
-      surface.masksToBounds = YES;
-      const CGFloat black[] = {0, 0, 0, 1};
-      CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-      CGColorRef color = CGColorCreate(space, black);
-      surface.backgroundColor = color;
-      CGColorRelease(color);
-      CGColorSpaceRelease(space);
+      surface.contents = images[i];
     }
     [CATransaction commit];
-    CGImageRelease(img);
   });
 }
 

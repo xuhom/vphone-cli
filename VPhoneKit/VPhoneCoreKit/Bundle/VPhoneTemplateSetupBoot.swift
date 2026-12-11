@@ -6,8 +6,13 @@ import Foundation
 public struct VPhoneGuestCallError: Error, CustomStringConvertible, Sendable {
     public enum Kind: Sendable {
         /// The request did not reach vphoned or its answer did not come back:
-        /// no control socket, the guest not connected, a timeout.
+        /// no control socket, a timeout.
         case transport
+        /// The VM answered with an error that carries no guest error: the guest
+        /// was not connected (nothing was sent), or the request failed in
+        /// transit (it may have been applied). The guest may connect later, so
+        /// it is worth retrying like `.transport`.
+        case notConnected
         /// vphoned answered with an error object.
         case refused
     }
@@ -36,7 +41,7 @@ public struct VPhoneGuestCallError: Error, CustomStringConvertible, Sendable {
     /// operation may succeed later (`retryable`, `reason: busy`).
     public var isRetryable: Bool {
         switch kind {
-        case .transport:
+        case .transport, .notConnected:
             return true
         case .refused:
             let detail = detail
@@ -679,7 +684,7 @@ public final class VPhoneTemplateSetupBoot {
         let end = deadline(timeouts.stallCapture)
         log("  capturing the stall:")
         do {
-            let rows = try call("processes.list", [:], deadline: end)["processes"] as? [[String: Any]] ?? []
+            let rows = try callList("processes.list", key: "processes", deadline: end)["processes"] as? [[String: Any]] ?? []
             let picked = rows.filter {
                 Self.isStallProcess(name: $0["name"] as? String ?? "", executable: $0["executable"] as? String ?? "")
             }
@@ -967,8 +972,12 @@ public final class VPhoneTemplateSetupBoot {
         let before = try bootMarker(deadline: end)
         do {
             _ = try machine.call("system.reboot", params: ["force": true], timeout: 30)
-        } catch let error as VPhoneGuestCallError where error.kind == .transport {
-            // The guest can go down before it answers.
+        } catch let error as VPhoneGuestCallError
+            where error.kind == .transport || error.kind == .notConnected
+        {
+            // The guest can go down before it answers (transport), or answer
+            // via the VM with no guest connected (notConnected); either way the
+            // reboot is in flight, so poll for the next boot marker.
         }
 
         // A guest that powers off instead of restarting stops the virtual
@@ -1040,7 +1049,7 @@ public final class VPhoneTemplateSetupBoot {
 
     private func verificationProblems(deadline end: Date) throws -> [String] {
         var problems: [String] = []
-        let snapshots = try strings(call("apfs.snapshots", [:], deadline: end)["snapshots"])
+        let snapshots = try strings(callList("apfs.snapshots", key: "snapshots", deadline: end)["snapshots"])
             .filter { $0.hasPrefix(Self.snapshotPrefix) }
         if !snapshots.isEmpty {
             problems.append("snapshots left: \(snapshots.joined(separator: ", "))")
@@ -1060,7 +1069,7 @@ public final class VPhoneTemplateSetupBoot {
         }
         let removed = Set(outcome.removedApps)
         if !removed.isEmpty {
-            let listed = try (call("apps.list", [:], deadline: end)["apps"] as? [[String: Any]] ?? [])
+            let listed = try (callList("apps.list", key: "apps", deadline: end)["apps"] as? [[String: Any]] ?? [])
                 .compactMap { $0["bundle_id"] as? String }
             let back = listed.filter { removed.contains($0) }
             if !back.isEmpty {
@@ -1085,7 +1094,7 @@ public final class VPhoneTemplateSetupBoot {
         guard plan.clearsCrashReports else { return }
         let end = deadline(timeouts.crashReports)
         do {
-            let reports = try (call("logs.crashes", [:], deadline: end)["crashes"] as? [[String: Any]] ?? [])
+            let reports = try (callList("logs.crashes", key: "crashes", deadline: end)["crashes"] as? [[String: Any]] ?? [])
                 .compactMap { $0["path"] as? String }
                 .filter(Self.isCrashReport)
             var left: [String] = []
@@ -1167,6 +1176,14 @@ public final class VPhoneTemplateSetupBoot {
     private func checkMachine() throws {
         if let reason = machine.failure() {
             throw StepError(reason)
+        }
+    }
+
+    /// A paged list method read whole, one `call` per page: vphoned answers
+    /// 200 rows at a time.
+    private func callList(_ method: String, key: String, deadline: Date) throws -> [String: Any] {
+        try VPhoneGuestPagedList.collect(key: key) { page in
+            try call(method, page, deadline: deadline)
         }
     }
 

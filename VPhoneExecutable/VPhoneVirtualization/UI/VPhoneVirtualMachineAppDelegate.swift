@@ -21,6 +21,7 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
     private var developerTunnel: VPhoneDeveloperTunnel?
     private var hostAutomationServer: VPhoneHostAutomationServer?
     private var cameraServer: VPhoneCameraServer?
+    private var bluetoothHCIServer: VPhoneBluetoothHCIServer?
     private var apiProxy: VPhoneAPIProxy?
     private var apiEndpoint: (url: URL, token: String)?
     private var remoteOwnsAPI = false
@@ -93,7 +94,11 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
         print("NVRAM   : \(options.nvramURL.path)")
         print("Config  : \(options.configURL.path)")
         print("CPU     : \(options.cpuCount)")
-        print("Memory  : \(options.memorySize / 1024 / 1024) MB")
+        if let minMem = options.minimumMemorySize {
+            print("Memory  : \(options.memorySize / 1024 / 1024) MB (elastic min \(minMem / 1024 / 1024) MB)")
+        } else {
+            print("Memory  : \(options.memorySize / 1024 / 1024) MB")
+        }
         print(
             "Screen: \(options.screenWidth)x\(options.screenHeight) @ \(options.screenPPI) PPI (scale \(options.screenScale)x)",
         )
@@ -109,6 +114,9 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
 
         let vm = try VPhoneVirtualMachine(options: options)
         self.vm = vm
+        let bluetooth = try await selectBluetoothDongle(
+            for: vm, machineDirectory: options.configURL.deletingLastPathComponent(),
+        )
 
         try await vm.start(forceDFU: command.dfu)
 
@@ -116,6 +124,7 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
         control.isHomePodGuest = options.isHomePodGuest
         control.isHomeViewGuest = options.isHomeViewGuest
         self.control = control
+        observePause(of: vm)
         if !command.dfu {
             control.unlocksAtStartup = vm.unlocksAtStartup
             if options.isDuoGuest {
@@ -139,18 +148,36 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
             timeZoneSync = VPhoneTimeZoneSync(control: control)
             clockSync = VPhoneClockSync(control: control)
             hostAudioLatencySync = VPhoneHostAudioLatencySync(control: control)
+            vm.memoryBalloon?.startMonitoring(
+                control: control,
+                isPaused: { [weak vm] in vm?.isPaused == true },
+            )
             if let udid = vm.udid {
                 developerTunnel = VPhoneDeveloperTunnel(udid: udid, isEnabled: vm.holdsDeveloperTunnel)
             } else if vm.holdsDeveloperTunnel {
                 print("[developer-tunnel] the guest's UDID is unknown; the CoreDevice tunnel is not held")
             }
 
-            let camServer = VPhoneCameraServer()
-            cameraServer = camServer
+            // The visionOS guest agent has no host camera endpoint.
+            if !options.isVisionOSGuest {
+                let server = VPhoneCameraServer()
+                server.setSources(VPhoneCameraSourceList(vm.cameraSources))
+                cameraServer = server
+            }
 
             if let device = vm.virtualMachine.socketDevices.first as? VZVirtioSocketDevice {
                 control.connect(device: device)
-                camServer.connect(device: device)
+                cameraServer?.connect(device: device)
+                if let bluetooth {
+                    bluetoothHCIServer = VPhoneBluetoothHCIServer(
+                        capture: bluetooth.capture,
+                        openStream: { try await control.openGuestStream() },
+                        backend: VPhoneUSBHCIBackend(
+                            transport: bluetooth.transport,
+                            reopen: { try VPhoneUSBBluetoothDongles.open(bluetooth.dongle) },
+                        ),
+                    )
+                }
                 if let listen = command.apiListen {
                     let hostScreen = VPhoneHostScreenService(
                         scale: options.screenScale,
@@ -187,7 +214,7 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
                 screenWidth: options.screenWidth,
                 screenHeight: options.screenHeight,
                 screenScale: options.screenScale,
-                isPhoneGuest: !options.isPadGuest && !options.usesTVOS && !options.isWatchGuest,
+                isPhoneGuest: !options.isPadGuest && !options.usesTVOS && !options.isWatchGuest && !options.isVisionOSGuest,
                 isPadGuest: options.isPadGuest,
                 isWatchGuest: options.isWatchGuest,
                 isDuoGuest: options.isDuoGuest,
@@ -203,6 +230,8 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
                     .path,
                 homePodGuest: options.isHomePodGuest,
                 usesTVOS: options.usesTVOS,
+                visionOSGuest: options.isVisionOSGuest,
+                restoredVisionOSVersion: options.restoredVisionOSVersion,
                 foldableGuest: options.isFoldableGuest,
             )
             wc.captureView?.escapeIsBackGesture = !options.isPadGuest && !options.isTVGuest
@@ -350,6 +379,11 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
             }
             if let camServer = cameraServer {
                 mc.cameraServer = camServer
+                mc.saveCameraSources = { [config = command.config] sources in
+                    let manifest = try VPhoneVirtualMachineManifest.load(from: config)
+                    try manifest.updating(cameraSources: sources).write(to: config)
+                    try VPhoneHostFilePermissions.makeAccessible(at: config)
+                }
                 camServer.onConnectionStateChange = { [weak mc] connected in
                     Task { @MainActor in
                         mc?.updateCameraConnectionState(connected: connected)
@@ -398,11 +432,12 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
                     hostAudioLatencySync?.start()
                 }
                 developerTunnel?.guestDidConnect()
+                self?.bluetoothHCIServer?.guestDidConnect()
                 Task { @MainActor [weak self] in
                     await self?.installPackageIfRequested(caps: caps)
                 }
             }
-            control.onDisconnect = { [weak mc, weak provider = locationProvider, weak timeZoneSync, weak clockSync, weak hostAudioLatencySync] in
+            control.onDisconnect = { [weak self, weak mc, weak provider = locationProvider, weak timeZoneSync, weak clockSync, weak hostAudioLatencySync] in
                 // A captured mouse drives a pointer that is gone; the Mac's
                 // cursor comes back instead of staying hidden and held.
                 mc?.captureView?.setMouseCaptured(false)
@@ -427,6 +462,7 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
                 timeZoneSync?.stop()
                 clockSync?.stop()
                 hostAudioLatencySync?.stop()
+                self?.bluetoothHCIServer?.guestDidDisconnect()
             }
         } else if !command.dfu {
             // Headless mode: no menu, so the machine's setting alone decides.
@@ -446,16 +482,18 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
                     hostAudioLatencySync?.start()
                 }
                 developerTunnel?.guestDidConnect()
+                self?.bluetoothHCIServer?.guestDidConnect()
                 Task { @MainActor [weak self] in
                     await self?.installPackageIfRequested(caps: caps)
                 }
             }
-            control.onDisconnect = { [weak provider = locationProvider, weak timeZoneSync, weak clockSync, weak hostAudioLatencySync] in
+            control.onDisconnect = { [weak self, weak provider = locationProvider, weak timeZoneSync, weak clockSync, weak hostAudioLatencySync] in
                 provider?.stopReplay()
                 provider?.stopForwarding()
                 timeZoneSync?.stop()
                 clockSync?.stop()
                 hostAudioLatencySync?.stop()
+                self?.bluetoothHCIServer?.guestDidDisconnect()
             }
         }
 
@@ -464,13 +502,15 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
             .deletingLastPathComponent()
             .appendingPathComponent("vphone.sock").path
         let server = VPhoneHostAutomationServer(socketPath: socketPath)
-        server.start(
+        if server.start(
             captureView: windowController?.captureView,
             screenRecorder: screenRecorder,
             control: control,
             screenWidth: options.screenWidth,
             screenHeight: options.screenHeight,
-        )
+        ) {
+            vm.setControlSocketPath(socketPath)
+        }
         server.virtualMachine = vm
         hostAutomationServer = server
         if command.noGraphics && !command.dfu && command.apiListen == nil {
@@ -481,6 +521,172 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
                 print("[remote] Unable to start LAN Remote: \(error)")
             }
         }
+    }
+
+    /// `pause()` and `resume()` post on the main actor and the observer runs at
+    /// once, so requests are refused before the guest stops and allowed again
+    /// before `guestResumedNotification` sets its clock.
+    @MainActor
+    private func observePause(of vm: VPhoneVirtualMachine) {
+        vm.releasesHeldInputBeforePause = { [weak self] in
+            (NSApp as? VPhoneApplication)?.releaseHeldGuestKeys()
+            await self?.control?.releaseHeldHIDKeys()
+        }
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: VPhoneVirtualMachine.pauseDidChangeNotification, object: nil)
+        center.addObserver(
+            self, selector: #selector(pauseDidChange(_:)),
+            name: VPhoneVirtualMachine.pauseDidChangeNotification, object: vm,
+        )
+    }
+
+    @MainActor @objc private func pauseDidChange(_ notification: Notification) {
+        guard let vm = notification.object as? VPhoneVirtualMachine, vm === self.vm else { return }
+        control?.isGuestPaused = vm.isPaused
+        windowController?.isGuestPaused = vm.isPaused
+        menuController?.updatePauseItem()
+    }
+
+    // MARK: - Bluetooth dongle
+
+    /// The USB Bluetooth dongle the VM boots with, opened, and its capture writer when capture is
+    /// on, or nil to boot without one. A window asks when there is no single free dongle; a
+    /// headless VM takes the first free one or fails. Throws when the user cancels or no dongle
+    /// can be used headless.
+    @MainActor
+    private func selectBluetoothDongle(
+        for vm: VPhoneVirtualMachine, machineDirectory: URL,
+    ) async throws -> (transport: VPhoneIOUSBHostTransport, dongle: VPhoneBluetoothDongle, capture: VPhoneBTSnoopWriter?)? {
+        guard !command.dfu, vm.usesHardwareBluetooth else { return nil }
+        let vmName = VPhoneDockName.name(forConfig: command.config)
+        var present = VPhoneUSBBluetoothDongles.present()
+        while true {
+            let dongle: VPhoneBluetoothDongle
+            switch VPhoneBluetoothDongleChoice.resolve(present, headless: command.noGraphics) {
+            case let .use(chosen):
+                dongle = chosen
+            case let .choose(dongles):
+                guard let chosen = await chooseBluetoothDongle(from: dongles) else {
+                    throw VPhoneVirtualMachineError.bluetoothBootDeclined(vmName: vmName)
+                }
+                dongle = chosen
+            case .confirmNone:
+                return try await confirmBootWithoutBluetooth(
+                    title: "No Bluetooth Dongle",
+                    message: "Hardware Bluetooth is on for this VM, but no USB Bluetooth dongle is plugged in. Boot without Bluetooth?",
+                    vmName: vmName,
+                )
+            case let .confirmClaimed(dongles):
+                let lines = dongles
+                    .map { VPhoneLocalization.format("%@ is in use by %@.", $0.label, $0.owner ?? "") }
+                    .joined(separator: "\n")
+                return try await confirmBootWithoutBluetooth(
+                    title: "Bluetooth Dongle In Use",
+                    message: VPhoneLocalization.format("%@ Boot without Bluetooth?", lines),
+                    vmName: vmName,
+                )
+            case let .fail(reason):
+                throw VPhoneVirtualMachineError.bluetoothDongleUnavailable(reason, vmName: vmName)
+            }
+            let transport: VPhoneIOUSBHostTransport
+            do {
+                transport = try VPhoneUSBBluetoothDongles.open(dongle)
+            } catch {
+                // Each failed open claims one more dongle, so the loop ends.
+                let claimed = dongle.claimed(by: "\(error)")
+                present = present.map { $0 == dongle ? claimed : $0 }
+                continue
+            }
+            print("[bluetooth-hci] using \(dongle.label)")
+            let capture = try await createCapture(
+                for: vm, in: machineDirectory, closingOnFailure: transport, vmName: vmName,
+            )
+            return (transport, dongle, capture)
+        }
+    }
+
+    /// The capture writer when capture is on, created before the VM starts, or nil when capture
+    /// is off or the user continues without it. When the file cannot be created, a headless VM
+    /// fails and a window asks; a failure or Cancel closes `transport` and throws.
+    @MainActor
+    private func createCapture(
+        for vm: VPhoneVirtualMachine, in machineDirectory: URL,
+        closingOnFailure transport: VPhoneIOUSBHostTransport, vmName: String,
+    ) async throws -> VPhoneBTSnoopWriter? {
+        guard vm.capturesBluetooth else { return nil }
+        let url = machineDirectory.appendingPathComponent(VPhoneBluetoothHCIServer.captureFileName)
+        do {
+            let writer = try VPhoneBTSnoopWriter(url: url)
+            do {
+                try VPhoneInvokingUser.current?.restoreOwnership(at: url)
+            } catch {
+                writer.close()
+                throw error
+            }
+            print("[bluetooth-hci] capture \(url.path)")
+            return writer
+        } catch {
+            let confirmed: Bool? = if command.noGraphics {
+                nil
+            } else {
+                await withCheckedContinuation { continuation in
+                    VPhoneAlert.present(
+                        title: "Cannot Record Bluetooth Capture",
+                        message: VPhoneLocalization.format(
+                            "%@ cannot be created: %@. Continue without capture?", url.path, "\(error)",
+                        ),
+                        style: .warning,
+                        buttons: ["Continue Without Capture", "Cancel"],
+                    ) { continuation.resume(returning: $0 == .alertFirstButtonReturn) }
+                }
+            }
+            switch VPhoneBluetoothCaptureChoice.resolve(headless: command.noGraphics, confirmed: confirmed) {
+            case .continueWithoutCapture:
+                print("[bluetooth-hci] booting without capture")
+                return nil
+            case .cancel, .fail:
+                transport.close()
+                throw VPhoneVirtualMachineError.bluetoothCaptureUnavailable(
+                    path: url.path, reason: "\(error)", vmName: vmName,
+                )
+            }
+        }
+    }
+
+    /// Asks to boot without Bluetooth: nil to boot, a throw for Cancel.
+    @MainActor
+    private func confirmBootWithoutBluetooth(
+        title: String, message: String, vmName: String,
+    ) async throws -> (transport: VPhoneIOUSBHostTransport, dongle: VPhoneBluetoothDongle, capture: VPhoneBTSnoopWriter?)? {
+        let response = await withCheckedContinuation { continuation in
+            VPhoneAlert.present(
+                title: title, message: message, style: .warning,
+                buttons: ["Boot Without Bluetooth", "Cancel"],
+            ) { continuation.resume(returning: $0) }
+        }
+        guard response == .alertFirstButtonReturn else {
+            throw VPhoneVirtualMachineError.bluetoothBootDeclined(vmName: vmName)
+        }
+        print("[bluetooth-hci] booting without Bluetooth")
+        return nil
+    }
+
+    /// The free dongle picked in the chooser, or nil for Cancel. `dongles` holds only free ones.
+    @MainActor
+    private func chooseBluetoothDongle(from dongles: [VPhoneBluetoothDongle]) async -> VPhoneBluetoothDongle? {
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 26), pullsDown: false)
+        picker.addItems(withTitles: dongles.map(\.label))
+        let alert = NSAlert()
+        alert.messageText = VPhoneLocalization.text("Choose a Bluetooth Dongle")
+        alert.informativeText = VPhoneLocalization.text("More than one free USB Bluetooth dongle is plugged in.")
+        alert.addButton(withTitle: VPhoneLocalization.text("Boot"))
+        alert.addButton(withTitle: VPhoneLocalization.text("Cancel")).keyEquivalent = "\u{1b}"
+        alert.accessoryView = picker
+        let response = await withCheckedContinuation { continuation in
+            VPhoneAlert.present(alert) { continuation.resume(returning: $0) }
+        }
+        guard response == .alertFirstButtonReturn, picker.indexOfSelectedItem >= 0 else { return nil }
+        return dongles[picker.indexOfSelectedItem]
     }
 
     /// The guest shows the VM's name, the folder holding config.plist, as its
@@ -584,11 +790,14 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
         lanRemoteBridge = nil
         apiEndpoint = nil
         remoteOwnsAPI = false
+
+        vm?.setControlSocketPath(nil)
         hostAutomationServer?.stop()
         portForwarder?.stop()
         apiProxy?.stop()
         control?.stop()
         developerTunnel?.stop()
+        vm?.memoryBalloon?.stopMonitoring()
     }
 
     @MainActor
@@ -670,6 +879,7 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
         clockSync?.stop()
         hostAudioLatencySync?.stop()
         cameraServer?.disconnect()
+        bluetoothHCIServer?.stop()
         menuController?.stopBatteryMonitoring()
         menuController?.guestPanelsWindowController.closeAttitudeDials()
         menuController?.tvRemoteWindowController.close()
@@ -690,6 +900,7 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
         hostAudioLatencySync = nil
         developerTunnel = nil
         cameraServer = nil
+        bluetoothHCIServer = nil
         hostAutomationServer = nil
         apiProxy = nil
         control = nil
@@ -793,6 +1004,22 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
         isShuttingDownGuest = true
         print("[vphone] Asking the guest to shut down")
         Task { @MainActor [weak self] in
+            // A paused guest cannot answer; it runs on to shut down, once a
+            // pause, resume or memory dump on its way has finished. The
+            // shutdown's time limit starts only then, so it cannot cut a dump
+            // short.
+            do {
+                try await self?.vm?.resumeWhenSettled()
+            } catch {
+                print("[vphone] Could not resume the paused guest to shut it down: \(error); turning it off")
+                self?.powerOff()
+                return
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: Self.guestShutdownTimeout)
+                print("[vphone] Guest still running after \(Self.guestShutdownTimeout); turning it off")
+                self?.powerOff()
+            }
             do {
                 try await control.shutDownGuest()
             } catch let VPhoneGuestControl.ControlError.guestError(message) {
@@ -801,11 +1028,6 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 // The guest can stop before it replies, so the connection drops.
             }
-        }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.guestShutdownTimeout)
-            print("[vphone] Guest still running after \(Self.guestShutdownTimeout); turning it off")
-            self?.powerOff()
         }
         return .terminateCancel
     }
@@ -816,7 +1038,9 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
+    /// Only the VM window counts: a boot dialog shown before it exists runs app-modal, and its
+    /// window closing is not a quit.
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool {
-        !command.noGraphics && !isRestartingVirtualMachine
+        !command.noGraphics && !isRestartingVirtualMachine && VPhoneAlert.hostWindow != nil
     }
 }

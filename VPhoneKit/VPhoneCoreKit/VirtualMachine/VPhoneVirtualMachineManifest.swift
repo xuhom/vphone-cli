@@ -92,8 +92,18 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
     /// CPU core count
     public let cpuCount: UInt
 
-    /// Memory size in bytes
+    /// Memory size in bytes (maximum / burst ceiling)
     public let memorySize: UInt64
+
+    /// Elastic memory floor in bytes for VirtIO balloon boot-ceiling and
+    /// steady-state reclaim. Missing (`nil`) in older manifests or when no
+    /// persistent boot ceiling is set.
+    public let minimumMemorySize: UInt64?
+
+    /// Lowest allowed elastic memory floor (1.5 GiB), keeping XNU, SpringBoard,
+    /// and trimmed system daemons above Jetsam thresholds while allowing small
+    /// 2-4 GiB guests to reclaim idle RAM.
+    public static let minimumAllowedElasticMemorySize: UInt64 = 1536 * 1024 * 1024
 
     /// Missing in older manifests, which keep the original USB keyboard.
     public let hardwareKeyboardEnabled: Bool?
@@ -132,6 +142,30 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
     public var keepsDeveloperTunnelOpen: Bool {
         holdsDeveloperTunnel ?? false
     }
+
+    // MARK: - Bluetooth
+
+    /// Whether vphone-vm gives the guest a USB Bluetooth dongle from the Mac
+    /// at boot. Missing in older manifests, which leave it off.
+    public let hardwareBluetooth: Bool?
+
+    public var usesHardwareBluetooth: Bool {
+        hardwareBluetooth ?? false
+    }
+
+    /// Whether vphone-vm records the guest's Bluetooth HCI traffic to
+    /// `bluetooth-hci.btsnoop`. Missing in older manifests, which leave it off.
+    public let bluetoothCapture: Bool?
+
+    public var capturesBluetooth: Bool {
+        bluetoothCapture ?? false
+    }
+    // MARK: - Camera
+
+    /// The host camera sources and the guest camera sides each feeds. Nil
+    /// in manifests that never saved camera sources; empty when the VM has
+    /// none.
+    @LossyCameraSources public private(set) var cameraSources: [VPhoneCameraSource]?
 
     // MARK: - Display
 
@@ -250,6 +284,26 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         /// shared network, set before this existed; false keeps vmnet's
         /// isolation, where each guest reaches only the Mac and beyond.
         public let reachesPeers: Bool?
+        /// An explicit host SOCKS5 endpoint `host:port` that tunnel-mode guest
+        /// TCP is transparently redirected through. Nil disables interception.
+        /// Never sourced from the Mac's system proxy. Valid only in `tunnel`
+        /// mode (`VPhoneNetworking.plan`); the CLI validates grammar and reject rules.
+        public let intercept: String?
+        /// When true, tunnel-mode guest UDP to port 443 is dropped, forcing
+        /// QUIC apps onto interceptable TCP. Absent or null means false.
+        public let interceptBlockQUIC: Bool?
+
+        /// `interceptBlockQUIC` with absent meaning false.
+        public var blockQUIC: Bool { interceptBlockQUIC ?? false }
+        /// When true, tunnel-mode guest UDP that is not for the gateway is
+        /// carried through the `intercept` proxy. Absent or null means false.
+        public let interceptUDP: Bool?
+        /// A dotted IPv4 resolver the guest's gateway DNS is carried to through
+        /// the `intercept` proxy. Absent or null means the Mac's resolver.
+        public let interceptDNS: String?
+
+        /// `interceptUDP` with absent meaning false.
+        public var udp: Bool { interceptUDP ?? false }
 
         public enum NetworkMode: String, Codable, Sendable {
             case nat
@@ -276,6 +330,10 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             localHostName: String? = nil,
             resolvesMacName: Bool? = nil,
             reachesPeers: Bool? = nil,
+            intercept: String? = nil,
+            interceptBlockQUIC: Bool? = nil,
+            interceptUDP: Bool? = nil,
+            interceptDNS: String? = nil,
         ) {
             self.mode = mode
             self.macAddress = macAddress
@@ -285,6 +343,10 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             self.localHostName = localHostName
             self.resolvesMacName = resolvesMacName
             self.reachesPeers = reachesPeers
+            self.intercept = intercept
+            self.interceptBlockQUIC = interceptBlockQUIC
+            self.interceptUDP = interceptUDP
+            self.interceptDNS = interceptDNS
         }
 
         /// The same configuration with one field replaced.
@@ -297,6 +359,10 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             localHostName: String?? = nil,
             resolvesMacName: Bool?? = nil,
             reachesPeers: Bool?? = nil,
+            intercept: String?? = nil,
+            interceptBlockQUIC: Bool? = nil,
+            interceptUDP: Bool? = nil,
+            interceptDNS: String?? = nil,
         ) -> NetworkConfig {
             NetworkConfig(
                 mode: mode ?? self.mode,
@@ -307,7 +373,98 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
                 localHostName: localHostName ?? self.localHostName,
                 resolvesMacName: resolvesMacName ?? self.resolvesMacName,
                 reachesPeers: reachesPeers ?? self.reachesPeers,
+                intercept: intercept ?? self.intercept,
+                interceptBlockQUIC: interceptBlockQUIC ?? self.interceptBlockQUIC,
+                interceptUDP: interceptUDP ?? self.interceptUDP,
+                interceptDNS: interceptDNS ?? self.interceptDNS,
             )
+        }
+
+        /// A rejected `intercept` value, carrying the validation message with the
+        /// raw value already redacted so a literal password never leaks.
+        public struct InterceptParseError: Error, CustomStringConvertible {
+            public let reason: String
+            public let redactedValue: String
+            public var description: String {
+                "networkConfig.intercept: \(reason), got \"\(redactedValue)\""
+            }
+        }
+
+        /// Redact a raw `intercept` value for display: everything between the
+        /// first `:` after the scheme (or after the start, if no scheme) and
+        /// the last `@` becomes `***`. Textual and independent of whether
+        /// `URLComponents` parses the value, so a literal password never
+        /// reaches a message or log. Reused by the network plan and `vm config`.
+        public static func redactIntercept(_ raw: String) -> String {
+            let afterScheme = raw.range(of: "://").map(\.upperBound) ?? raw.startIndex
+            guard let colon = raw[afterScheme...].firstIndex(of: ":"),
+                  let at = raw.lastIndex(of: "@"), colon < at else { return raw }
+            return "\(raw[..<raw.index(after: colon)])***\(raw[at...])"
+        }
+
+        /// Parse a SOCKS5 proxy spec and validate its grammar and `${…}`
+        /// token set. Accepts a bare `host:port` (equivalent to
+        /// `socks5://host:port`, no credentials) or
+        /// `socks5://[user[:password]@]host:port`. The scheme, if present, must
+        /// be `socks5`. Host is an IPv4 address, a bracketed IPv6 literal
+        /// (`[::1]`, returned with the brackets stripped), or a hostname; port
+        /// is 1-65535; userinfo is percent-decoded. The returned `user`/
+        /// `password` are raw and may still carry a `${…}` token — substitution
+        /// happens at VM start, not here. The single owner of the grammar,
+        /// reused by the network plan and `vm config`; throws an
+        /// `InterceptParseError` (message already redacted) on reject.
+        public static func parseInterceptEndpoint(_ value: String) throws -> VPhoneInterceptEndpoint {
+            func reject(_ reason: String) -> InterceptParseError {
+                InterceptParseError(reason: reason, redactedValue: redactIntercept(value))
+            }
+            let normalized = value.contains("://") ? value : "socks5://\(value)"
+            guard let components = URLComponents(string: normalized) else {
+                throw reject("expected host:port with port 1-65535")
+            }
+            guard components.scheme == "socks5" else {
+                throw reject("scheme must be socks5")
+            }
+            guard let rawHost = components.host, !rawHost.isEmpty else {
+                throw reject("empty host")
+            }
+            guard let port = components.port, (1...65535).contains(port) else {
+                throw reject("expected host:port with port 1-65535")
+            }
+            for field in [components.user, components.password] where field.map(hasOnlyInterceptTokens) == false {
+                throw reject("unrecognized ${…} token in credentials")
+            }
+            let host = rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
+                ? String(rawHost.dropFirst().dropLast())
+                : rawHost
+            return VPhoneInterceptEndpoint(host: host, port: UInt16(port), user: components.user, password: components.password)
+        }
+
+        /// Whether a percent-decoded userinfo field contains only the three
+        /// supported tokens (`${env:NAME}`, `${vm.name}`, `${vm.id}`) wherever
+        /// `${` appears. A `${` that closes to anything else, or never closes,
+        /// is rejected. Values are validated, never resolved, here.
+        private static func hasOnlyInterceptTokens(_ field: String) -> Bool {
+            expandInterceptTokens(field) { name in
+                let valid = name == "vm.name" || name == "vm.id"
+                    || (name.hasPrefix("env:") && name.count > 4 && !name.contains("{"))
+                return valid ? "" : nil
+            } != nil
+        }
+
+        /// The one `${…}` scanner, shared by validation and VM-start
+        /// substitution: replaces each token with `resolve(name)`, or returns
+        /// nil when `resolve` does or a `${` never closes.
+        static func expandInterceptTokens(_ field: String, _ resolve: (String) -> String?) -> String? {
+            var result = ""
+            var index = field.startIndex
+            while let open = field.range(of: "${", range: index ..< field.endIndex) {
+                result += field[index ..< open.lowerBound]
+                guard let close = field[open.upperBound...].firstIndex(of: "}"),
+                      let value = resolve(String(field[open.upperBound ..< close])) else { return nil }
+                result += value
+                index = field.index(after: close)
+            }
+            return result + field[index...]
         }
 
         /// A fixed IPv4 configuration for the guest's NIC.
@@ -394,6 +551,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         machineIdentifier: Data = Data(),
         cpuCount: UInt,
         memorySize: UInt64,
+        minimumMemorySize: UInt64? = nil,
         screenConfig: ScreenConfig = .default,
         networkConfig: NetworkConfig = .default,
         diskImage: String = "Disk.img",
@@ -406,6 +564,9 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         syncsHostLocation: Bool? = nil,
         duoDisplayMode: DuoDisplayMode? = nil,
         holdsDeveloperTunnel: Bool? = nil,
+        hardwareBluetooth: Bool? = nil,
+        bluetoothCapture: Bool? = nil,
+        cameraSources: [VPhoneCameraSource]? = nil,
     ) {
         schemaVersion = Self.currentSchemaVersion
         self.platformType = platformType
@@ -413,6 +574,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         self.machineIdentifier = machineIdentifier
         self.cpuCount = cpuCount
         self.memorySize = memorySize
+        self.minimumMemorySize = minimumMemorySize
         self.screenConfig = screenConfig
         self.networkConfig = networkConfig
         self.diskImage = diskImage
@@ -425,6 +587,9 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         self.syncsHostLocation = syncsHostLocation
         self.duoDisplayMode = duoDisplayMode
         self.holdsDeveloperTunnel = holdsDeveloperTunnel
+        self.hardwareBluetooth = hardwareBluetooth
+        self.bluetoothCapture = bluetoothCapture
+        self.cameraSources = cameraSources
     }
 
     // MARK: - Creation
@@ -589,6 +754,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
     public func updating(
         cpuCount: UInt? = nil,
         memorySize: UInt64? = nil,
+        minimumMemorySize: UInt64?? = nil,
         machineIdentifier: Data? = nil,
         networkConfig: NetworkConfig? = nil,
         hardwareKeyboardEnabled: Bool? = nil,
@@ -596,6 +762,9 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         syncsHostLocation: Bool? = nil,
         duoDisplayMode: DuoDisplayMode? = nil,
         holdsDeveloperTunnel: Bool? = nil,
+        hardwareBluetooth: Bool? = nil,
+        bluetoothCapture: Bool? = nil,
+        cameraSources: [VPhoneCameraSource]? = nil,
     ) -> VPhoneVirtualMachineManifest {
         VPhoneVirtualMachineManifest(
             platformType: platformType,
@@ -603,6 +772,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             machineIdentifier: machineIdentifier ?? self.machineIdentifier,
             cpuCount: cpuCount ?? self.cpuCount,
             memorySize: memorySize ?? self.memorySize,
+            minimumMemorySize: minimumMemorySize ?? self.minimumMemorySize,
             screenConfig: duoDisplayMode?.screen ?? screenConfig,
             networkConfig: networkConfig ?? self.networkConfig,
             diskImage: diskImage,
@@ -615,6 +785,9 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             syncsHostLocation: syncsHostLocation ?? self.syncsHostLocation,
             duoDisplayMode: duoDisplayMode ?? self.duoDisplayMode,
             holdsDeveloperTunnel: holdsDeveloperTunnel ?? self.holdsDeveloperTunnel,
+            hardwareBluetooth: hardwareBluetooth ?? self.hardwareBluetooth,
+            bluetoothCapture: bluetoothCapture ?? self.bluetoothCapture,
+            cameraSources: cameraSources ?? self.cameraSources,
         )
     }
 
@@ -626,6 +799,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             machineIdentifier: machineIdentifier,
             cpuCount: cpuCount,
             memorySize: memorySize,
+            minimumMemorySize: minimumMemorySize,
             screenConfig: screenConfig,
             networkConfig: networkConfig,
             diskImage: diskImage,
@@ -638,6 +812,9 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             syncsHostLocation: syncsHostLocation,
             duoDisplayMode: duoDisplayMode,
             holdsDeveloperTunnel: holdsDeveloperTunnel,
+            hardwareBluetooth: hardwareBluetooth,
+            bluetoothCapture: bluetoothCapture,
+            cameraSources: cameraSources,
         )
     }
 
@@ -651,6 +828,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             machineIdentifier: machineIdentifier,
             cpuCount: cpuCount,
             memorySize: memorySize,
+            minimumMemorySize: minimumMemorySize,
             screenConfig: device.productType == "iPhone19,4" ? (duoDisplayMode?.screen ?? device.screen) : device.screen,
             networkConfig: networkConfig,
             diskImage: diskImage,
@@ -663,6 +841,90 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             syncsHostLocation: syncsHostLocation,
             duoDisplayMode: device.productType == "iPhone19,4" ? duoDisplayMode : nil,
             holdsDeveloperTunnel: holdsDeveloperTunnel,
+            hardwareBluetooth: hardwareBluetooth,
+            bluetoothCapture: bluetoothCapture,
+            cameraSources: cameraSources,
         )
+    }
+}
+
+// MARK: - Elastic Balloon Watermarks
+
+/// Adaptive closed-loop thresholds and step sizes for the VirtIO memory balloon
+/// controller, scaled to the guest's current active target memory so small
+/// 1.5-4 GiB guests settle cleanly at their floor without oscillating while
+/// 6-8 GiB+ guests keep the original headroom margins.
+public struct VPhoneBalloonWatermarks: Sendable, Equatable {
+    public let criticalThresholdBytes: UInt64
+    public let urgentDriftThresholdBytes: UInt64
+    public let burstThresholdBytes: UInt64
+    public let pressureReclaimThresholdBytes: UInt64
+    public let settleReclaimThresholdBytes: UInt64
+
+    public let criticalStepBytes: UInt64
+    public let burstStepBytes: UInt64
+    public let pressureStepBytes: UInt64
+    public let reclaimStepBytes: UInt64
+
+    public init(targetGuestMemoryBytes: UInt64, maxMemoryBytes: UInt64) {
+        let mib: UInt64 = 1024 * 1024
+        let smallTarget = targetGuestMemoryBytes <= 3072 * mib
+
+        criticalStepBytes = (smallTarget ? 512 : 1024) * mib
+        burstStepBytes = (smallTarget ? 256 : 512) * mib
+        pressureStepBytes = (smallTarget ? 256 : 512) * mib
+        reclaimStepBytes = (smallTarget ? 128 : 256) * mib
+
+        criticalThresholdBytes = Self.clamp(
+            (targetGuestMemoryBytes * 10) / 100,
+            min: 192 * mib,
+            max: 640 * mib,
+        )
+        urgentDriftThresholdBytes = Self.clamp(
+            (targetGuestMemoryBytes * 14) / 100,
+            min: 256 * mib,
+            max: 896 * mib,
+        )
+        burstThresholdBytes = Self.clamp(
+            (targetGuestMemoryBytes * 18) / 100,
+            min: 320 * mib,
+            max: 1152 * mib,
+        )
+
+        // Hysteresis margin absorbs integer-percent `kern.memorystatus_level`
+        // quantization (1% of `maxMemoryBytes`) so reclaiming one step never
+        // drops available RAM back into the burst-relief band.
+        let hysteresisMarginBytes = Self.clamp(
+            maxMemoryBytes / 32,
+            min: 128 * mib,
+            max: 256 * mib,
+        )
+        pressureReclaimThresholdBytes = burstThresholdBytes + pressureStepBytes + 128 * mib
+        settleReclaimThresholdBytes = burstThresholdBytes + reclaimStepBytes + hysteresisMarginBytes
+    }
+
+    private static func clamp(_ value: UInt64, min lower: UInt64, max upper: UInt64) -> UInt64 {
+        Swift.min(Swift.max(value, lower), upper)
+    }
+
+    /// Returns whether the host balloon controller needs periodic guest
+    /// `memory.pressure` polling. When false (no elastic floor, normal host
+    /// pressure, and zero inflated pages), the controller stays purely
+    /// event-driven with zero idle VSOCK wakeups.
+    public static func shouldPollGuestPressure(
+        driverReady: Bool,
+        autoMode: Bool,
+        hostPressureActive: Bool,
+        inflatedPages16K: Int,
+        targetPFNs: UInt32,
+        minimumFloorBytes: UInt64?,
+        memorySizeBytes: UInt64,
+    ) -> Bool {
+        guard driverReady else { return false }
+        if inflatedPages16K > 0 || targetPFNs > 0 { return true }
+        guard autoMode else { return false }
+        if hostPressureActive { return true }
+        if let floor = minimumFloorBytes, floor < memorySizeBytes { return true }
+        return false
     }
 }

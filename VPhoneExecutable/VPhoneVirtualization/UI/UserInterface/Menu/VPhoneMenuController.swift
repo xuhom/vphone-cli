@@ -1,6 +1,7 @@
 import AppKit
 import Dynamic
 import Foundation
+import VPhoneCoreKit
 
 // MARK: - Menu Controller
 
@@ -12,6 +13,8 @@ class VPhoneMenuController {
     let guestPanelsWindowController: VPhoneGuestPanelsWindowController
     weak var vm: VPhoneVirtualMachine? {
         didSet {
+            updateMemoryDumpItem()
+            updatePauseItem()
             hardwareKeyboardItem?.state = vm?.usesHardwareKeyboard == true ? .on : .off
             hardwareKeyboardItem?.isEnabled = vm != nil
             if let vm, let item = hardwareKeyboardItem {
@@ -81,6 +84,9 @@ class VPhoneMenuController {
     var connectDevModeStatusItem: NSMenuItem?
     var connectPingItem: NSMenuItem?
     var connectGuestHashItem: NSMenuItem?
+    var memoryDumpItem: NSMenuItem?
+    var pauseItem: NSMenuItem?
+    var isSavingMemoryDump = false
     var installBootstrapItem: NSMenuItem?
     var installBootstrapFromFileItem: NSMenuItem?
     var uninstallBootstrapItem: NSMenuItem?
@@ -136,22 +142,11 @@ class VPhoneMenuController {
     }
     private var alwaysOnTopItem: NSMenuItem?
     var onAlwaysOnTopChange: ((Bool) -> Void)?
-    var cameraServer: VPhoneCameraServer? {
-        didSet {
-            cameraServer?.onSourceStateChange = { [weak self] in self?.updateCameraSourceState() }
-            cameraServer?.onError = { message in
-                VPhoneAlert.present(title: "Camera Error", message: message, style: .warning)
-            }
-            updateCameraSourceState()
-        }
-    }
-    var cameraStatusItem: NSMenuItem?
-    var cameraSourceOffItem: NSMenuItem?
-    var cameraSourceTestPatternItem: NSMenuItem?
-    var cameraSourceVideoFileItem: NSMenuItem?
-    var cameraSourceBuiltInItem: NSMenuItem?
-    var cameraSourceSystemCameraItem: NSMenuItem?
-    var cameraStartStopItem: NSMenuItem?
+    var cameraServer: VPhoneCameraServer?
+    /// The Camera section's items, rebuilt from the source list on each change.
+    var cameraMenuItems: [NSMenuItem] = []
+    /// Saves the camera sources to this machine's config.plist.
+    var saveCameraSources: (([VPhoneCameraSource]) throws -> Void)?
     weak var captureView: VPhoneVirtualMachineView? {
         didSet {
             captureView?.onMouseCaptureChange = { [weak self] captured in
@@ -168,13 +163,20 @@ class VPhoneMenuController {
     var powerSourceRetainedPtr: UnsafeMutableRawPointer?
     var lowPowerObserver: (any NSObjectProtocol)?
 
+    /// The machine's folder, which holds its config.plist.
+    let machine: URL
+
     init(keySender: VPhoneVirtualMachineKeySender, control: VPhoneGuestControl, machine: URL) {
         self.keySender = keySender
         self.control = control
+        self.machine = machine
         socks5Menu = VPhoneSOCKS5Menu(machine: machine)
         guestToolsWindowController = VPhoneGuestToolsWindowController(control: control)
         guestPanelsWindowController = VPhoneGuestPanelsWindowController(control: control)
         setupMenuBar()
+        guestPanelsWindowController.onDumpProcess = { [weak self] pid, name in
+            self?.dumpProcessMemory(pid: pid, name: name)
+        }
     }
 
     // MARK: - Menu Bar Setup

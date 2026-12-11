@@ -16,15 +16,19 @@ static double milliseconds(void) {
  VPAxFunctions f;
  int maxElements,maxDepth,maxQueries,timeoutMS,queries,verified,mismatch,unavailable;
  double start;
- NSMutableArray *seen;
+ CFMutableDictionaryRef seenMap;
+ NSUInteger seenCount;
  NSMutableSet *active,*reasons;
  BOOL incomplete,switchesEnabled,retryAttempted,retryResolved;
  double readinessWait;
  NSArray *initialReadinessErrors;
 }
-- (NSDictionary *)node:(CFTypeRef)element parent:(CFTypeRef)parent depth:(int)depth;
+- (NSDictionary *)node:(CFTypeRef)element parent:(CFTypeRef)parent depth:(int)depth path:(NSArray *)path;
 @end
 @implementation VPAxWalker
+- (void)dealloc {
+ if(seenMap) { CFRelease(seenMap); seenMap=NULL; }
+}
 - (BOOL)budget {
  if(queries>=maxQueries) {[reasons addObject:@"max_queries"];return NO;}
  if(milliseconds()-start>=timeoutMS) {[reasons addObject:@"timeout"];return NO;}
@@ -88,20 +92,22 @@ static double milliseconds(void) {
  if(matches) ++verified; else {++mismatch;incomplete=YES;}
  return @(matches);
 }
-- (NSDictionary *)node:(CFTypeRef)element parent:(CFTypeRef)parent depth:(int)depth {
+- (NSDictionary *)node:(CFTypeRef)element parent:(CFTypeRef)parent depth:(int)depth path:(NSArray *)path {
  if(![self budget]) return nil;
- NSUInteger existing=NSNotFound;
- for(NSUInteger index=0;index<seen.count;++index) if(CFEqual(element,(__bridge CFTypeRef)seen[index])) {existing=index;break;}
- if(existing!=NSNotFound) {
+ const void *existingValue=NULL;
+ if(CFDictionaryGetValueIfPresent(seenMap,element,&existingValue)) {
+  NSUInteger existing=(NSUInteger)(uintptr_t)existingValue;
   NSMutableArray *errors=[NSMutableArray array];
   id proof=[self parentProof:element parent:parent errors:errors];
   NSString *reference=[NSString stringWithFormat:@"ax-%lu",(unsigned long)existing];
   BOOL cycle=[active containsObject:reference]; if(cycle) incomplete=YES;
-  return @{@"ref":reference,@"cycle":@(cycle),@"parent_verified":proof,@"query_errors":errors.copy};
+  return @{@"ref":reference,@"path":path,@"cycle":@(cycle),@"parent_verified":proof,@"query_errors":errors.copy};
  }
- if(seen.count>=(NSUInteger)maxElements) {[reasons addObject:@"max_elements"];return nil;}
- NSString *identity=[NSString stringWithFormat:@"ax-%lu",(unsigned long)seen.count];
- [seen addObject:(__bridge id)element];[active addObject:identity];
+ if(seenCount>=(NSUInteger)maxElements) {[reasons addObject:@"max_elements"];return nil;}
+ NSUInteger index=seenCount++;
+ NSString *identity=[NSString stringWithFormat:@"ax-%lu",(unsigned long)index];
+ CFDictionarySetValue(seenMap,element,(const void *)(uintptr_t)index);
+ [active addObject:identity];
  NSMutableArray *errors=[NSMutableArray array];
  id proof=[self parentProof:element parent:parent errors:errors];
  NSString *label=[self text:depth==0?[self rootLabel:element errors:errors]:[self attribute:2001 element:element errors:errors]];
@@ -123,14 +129,14 @@ static double milliseconds(void) {
    CFTypeRef child=CFArrayGetValueAtIndex(array,i);
    if(!child || CFGetTypeID(child)!=f.elementTypeID()) {status=@"unavailable";incomplete=YES;
     [errors addObject:@{@"attribute":@5001,@"error_code":@0,@"value_present":@(child!=NULL),@"invalid_child_type":@YES}];continue;}
-   NSDictionary *node=[self node:child parent:element depth:depth+1];
+   NSDictionary *node=[self node:child parent:element depth:depth+1 path:[path arrayByAddingObject:@(i)]];
    if(!node) {status=@"truncated";break;}
    [children addObject:node];
   }
  }
  if(![self budget] && [status isEqual:@"unavailable"]) status=@"truncated";
  [active removeObject:identity];
- return @{@"id":identity,@"label":label,@"identifier":identifier,@"role":role,@"frame":frame,
+ return @{@"id":identity,@"path":path,@"label":label,@"identifier":identifier,@"role":role,@"frame":frame,
    @"children":children.copy,@"children_status":status,@"query_errors":errors.copy,@"parent_verified":proof,@"depth":@(depth)};
 }
 @end
@@ -142,12 +148,13 @@ NSDictionary *vp_ax_walk_with_readiness(VPAxFunctions functions, CFTypeRef root,
  VPAxWalker *walker=[VPAxWalker new];walker->f=functions;walker->switchesEnabled=switchesEnabled;
  walker->maxElements=MAX(1,MIN(elements,2000));walker->maxDepth=MAX(0,MIN(depth,32));
  walker->timeoutMS=MAX(100,MIN(duration,10000));walker->maxQueries=walker->maxElements*8;
- walker->seen=[NSMutableArray array];walker->active=[NSMutableSet set];walker->reasons=[NSMutableSet set];walker->start=milliseconds();
- NSDictionary *node=root && functions.copy && functions.elementTypeID?[walker node:root parent:NULL depth:0]:nil;
+ walker->seenMap=CFDictionaryCreateMutable(kCFAllocatorDefault,0,&kCFTypeDictionaryKeyCallBacks,NULL);
+ walker->seenCount=0;walker->active=[NSMutableSet set];walker->reasons=[NSMutableSet set];walker->start=milliseconds();
+ NSDictionary *node=root && functions.copy && functions.elementTypeID && walker->seenMap?[walker node:root parent:NULL depth:0 path:@[]]:nil;
  BOOL truncated=walker->reasons.count>0;
  NSString *status=!node?@"unavailable":truncated || walker->incomplete?@"partial":@"complete";
  return @{@"source":@"ax",@"format":@"nested",@"relationship_source":@"AXUIElementCopyAttributeValue:5001",
-  @"pid":@(pid),@"roots":node?@[node]:@[],@"count":@(walker->seen.count),@"status":status,
+  @"pid":@(pid),@"roots":node?@[node]:@[],@"count":@(walker->seenCount),@"status":status,
   @"truncated":@(truncated),@"truncation_reasons":[walker->reasons.allObjects sortedArrayUsingSelector:@selector(compare:)],
   @"limits":@{@"max_elements":@(walker->maxElements),@"max_depth":@(walker->maxDepth),@"max_queries":@(walker->maxQueries),@"timeout_ms":@(walker->timeoutMS)},
   @"queries":@(walker->queries),@"elapsed_ms":@(milliseconds()-walker->start),
@@ -156,7 +163,7 @@ NSDictionary *vp_ax_walk_with_readiness(VPAxFunctions functions, CFTypeRef root,
    @"initial_query_errors":walker->initialReadinessErrors?:@[]},
   @"parent_checks":@{@"verified":@(walker->verified),@"mismatch":@(walker->mismatch),@"unavailable":@(walker->unavailable)}};
 }
-NSDictionary *vp_ax_hierarchy(int pid,int maxElements,int maxDepth,int timeoutMS) {
+VPAxFunctions vp_ax_load_functions(void) {
  void *ax=dlopen("/System/Library/PrivateFrameworks/AXRuntime.framework/AXRuntime",RTLD_NOW);
  VPAxFunctions f={0};
 #define LOAD(M,N) f.M=(typeof(f.M))(ax?dlsym(ax,N):NULL)
@@ -164,7 +171,10 @@ NSDictionary *vp_ax_hierarchy(int pid,int maxElements,int maxDepth,int timeoutMS
  LOAD(setTimeout,"AXUIElementSetMessagingTimeout");LOAD(elementTypeID,"AXUIElementGetTypeID");
  LOAD(valueTypeID,"AXValueGetTypeID");LOAD(getValue,"AXValueGetValue");
 #undef LOAD
- CFTypeRef root=f.createApp && pid>1?f.createApp(pid):NULL;
+ return f;
+}
+// The one place AX is switched on for an invocation and restored afterwards.
+NSDictionary *vp_ax_with_enabled(void (^body)(BOOL enabledForInvocation)) {
  void *library=dlopen("/usr/lib/libAccessibility.dylib",RTLD_NOW);
  Boolean (*appEnabled)(void)=library?dlsym(library,"_AXSApplicationAccessibilityEnabled"):NULL;
  void (*setApp)(Boolean)=library?dlsym(library,"_AXSApplicationAccessibilitySetEnabled"):NULL;
@@ -175,23 +185,36 @@ NSDictionary *vp_ax_hierarchy(int pid,int maxElements,int maxDepth,int timeoutMS
  if(client) client(2); if(override) override(2);
  BOOL beforeApp=appEnabled?appEnabled():NO,beforeAuto=autoEnabled?autoEnabled():NO;
  BOOL changedApp=appEnabled && setApp && !beforeApp, changedAuto=autoEnabled && setAuto && !beforeAuto;
- NSDictionary *result=nil;
  @try {
   if(changedApp) setApp(true); if(changedAuto) setAuto(true);
   BOOL enabledForInvocation=(changedApp && appEnabled()) || (changedAuto && autoEnabled());
-  result=vp_ax_walk_with_readiness(f,root,pid,maxElements,maxDepth,timeoutMS,enabledForInvocation);
- } @catch(NSException *exception) {
-  NSMutableDictionary *failure=[vp_ax_walk(f,NULL,pid,maxElements,maxDepth,timeoutMS) mutableCopy];
-  failure[@"native_exception"]=exception.name; result=failure.copy;
+  body(enabledForInvocation);
  } @finally {
   if(changedAuto)setAuto(false);if(changedApp)setApp(false);
  }
+ return @{@"requesting_client":@(client!=NULL),@"requesting_client_override":@(override!=NULL),
+  @"switches_before":@{@"application":appEnabled?@(beforeApp):NSNull.null,@"automation":autoEnabled?@(beforeAuto):NSNull.null},
+  @"switches_after_restore":@{@"application":appEnabled?@(appEnabled()):NSNull.null,@"automation":autoEnabled?@(autoEnabled()):NSNull.null}};
+}
+NSDictionary *vp_ax_hierarchy(int pid,int maxElements,int maxDepth,int timeoutMS) {
+ VPAxFunctions f=vp_ax_load_functions();
+ CFTypeRef root=f.createApp && pid>1?f.createApp(pid):NULL;
+ __block NSDictionary *result=nil;
+ NSDictionary *switches=vp_ax_with_enabled(^(BOOL enabledForInvocation) {
+  @try {
+   result=vp_ax_walk_with_readiness(f,root,pid,maxElements,maxDepth,timeoutMS,enabledForInvocation);
+  } @catch(NSException *exception) {
+   NSMutableDictionary *failure=[vp_ax_walk(f,NULL,pid,maxElements,maxDepth,timeoutMS) mutableCopy];
+   failure[@"native_exception"]=exception.name; result=failure.copy;
+  }
+ });
  NSMutableDictionary *report=[result mutableCopy];
  report[@"symbols"]=@{@"create_application":@(f.createApp!=NULL),@"copy_attribute":@(f.copy!=NULL),
   @"set_timeout":@(f.setTimeout!=NULL),@"element_type_id":@(f.elementTypeID!=NULL),
-  @"requesting_client":@(client!=NULL),@"requesting_client_override":@(override!=NULL)};
- report[@"switches_before"]=@{@"application":appEnabled?@(beforeApp):NSNull.null,@"automation":autoEnabled?@(beforeAuto):NSNull.null};
- report[@"switches_after_restore"]=@{@"application":appEnabled?@(appEnabled()):NSNull.null,@"automation":autoEnabled?@(autoEnabled()):NSNull.null};
+  @"requesting_client":switches[@"requesting_client"],@"requesting_client_override":switches[@"requesting_client_override"]};
+ NSDictionary *before=switches[@"switches_before"],*after=switches[@"switches_after_restore"];
+ report[@"switches_before"]=before;
+ report[@"switches_after_restore"]=after;
  result=report.copy;
  if(root) CFRelease(root);
  return result;

@@ -317,15 +317,19 @@ void vcc_install_synthetic(void) {
   // configuration objects in x4/x5, client context in x6, and output in x7.
   vcc_log(@"  source creation ABI: %@", videoABI ? @"video/8" : @"legacy/5");
 
-  id backing = vcc_build_backing();
-  if (!backing) return;
-  void *source = vcc_create_synthetic_source(create_p, videoABI, backing);
-  if (!source) {
-    vcc_log(@"  create returned NULL — abort");
-    return;
+  // One source per camera: Back (0) and Front (1).
+  void *sources[VPHONE_VCAM_CAMERA_COUNT] = {NULL};
+  for (int cam = 0; cam < VPHONE_VCAM_CAMERA_COUNT; cam++) {
+    id backing = vcc_build_backing(cam);
+    if (!backing) return;
+    sources[cam] = vcc_create_synthetic_source(create_p, videoABI, backing);
+    if (!sources[cam]) {
+      vcc_log(@"  create returned NULL for camera %d — abort", cam);
+      return;
+    }
   }
 
-  vcc_probe_contract(source);
+  vcc_probe_contract(sources[VPHONE_VCAM_CAMERA_BACK]);
 
   // Dump ALL existing sources' AttributesDictionary so we can mirror what
   // the daemon's stock (bring-up / hardware) sources use for keys like
@@ -373,7 +377,9 @@ void vcc_install_synthetic(void) {
     return;
   }
   CFIndex preCount = CFArrayGetCount(list);
-  CFArrayAppendValue(list, source);
+  for (int cam = 0; cam < VPHONE_VCAM_CAMERA_COUNT; cam++) {
+    CFArrayAppendValue(list, sources[cam]);
+  }
   CFIndex postCount = CFArrayGetCount(list);
   vcc_log(@"  appended source — list %ld -> %ld", (long)preCount,
           (long)postCount);

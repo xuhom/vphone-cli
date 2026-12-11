@@ -45,6 +45,34 @@ struct ARM64FramePacingEncoderTests {
     }
 }
 
+// Frozen from Keystone 0.9.2 (`kstool arm64 "<insn>"`) outside the repository; also round-tripped through Capstone.
+@Suite("VirtIO balloon zflags bit-clear encoder")
+struct ARM64VirtioBalloonEncoderTests {
+    @Test func `matches Keystone and decodes shifted right operand`() throws {
+        let cases: [(UInt32, UInt32, Data?)] = [
+            (0x0A7A_7503, 29, ARM64Encoder.encodeBicWShiftedRight(rd: 3, rn: 8, rm: 26, lsr: 29)),
+            (0x0A62_0020, 0, ARM64Encoder.encodeBicWShiftedRight(rd: 0, rn: 1, rm: 2, lsr: 0)),
+            (0x0A62_0420, 1, ARM64Encoder.encodeBicWShiftedRight(rd: 0, rn: 1, rm: 2, lsr: 1)),
+            (0x0A60_7FFE, 31, ARM64Encoder.encodeBicWShiftedRight(rd: 30, rn: 31, rm: 0, lsr: 31)),
+        ]
+        let disasm = ARM64Disassembler()
+        for (word, shift, encoded) in cases {
+            let bytes = try #require(encoded)
+            #expect(bytes == ARM64.encodeU32(word))
+            let insn = try #require(disasm.disassembleOne(bytes))
+            #expect(insn.mnemonic == "bic")
+            if shift > 0 {
+                #expect(insn.detail?.operands.last?.shift.type == .lsr)
+                #expect(insn.detail?.operands.last?.shift.amount == shift)
+            }
+        }
+        #expect(ARM64Encoder.encodeBicWShiftedRight(rd: 32, rn: 0, rm: 0, lsr: 0) == nil)
+        #expect(ARM64Encoder.encodeBicWShiftedRight(rd: 0, rn: 32, rm: 0, lsr: 0) == nil)
+        #expect(ARM64Encoder.encodeBicWShiftedRight(rd: 0, rn: 0, rm: 32, lsr: 0) == nil)
+        #expect(ARM64Encoder.encodeBicWShiftedRight(rd: 0, rn: 0, rm: 0, lsr: 32) == nil)
+    }
+}
+
 // Keystone 0.9.2, native ks_asm driver; also decoded through Capstone.
 @Suite("GLES viewport floating point encoders")
 struct ARM64ViewportEncoderTests {
@@ -69,6 +97,37 @@ struct ARM64ViewportEncoderTests {
         #expect(ARM64Encoder.encodeFaddSubD(subtract: false, rd: 32, rn: 0, rm: 0) == nil)
         #expect(ARM64Encoder.encodeFaddSubD(subtract: true, rd: 0, rn: 32, rm: 0) == nil)
         #expect(ARM64Encoder.encodeFaddSubD(subtract: true, rd: 0, rn: 0, rm: 32) == nil)
+    }
+}
+
+@Suite("GLES blit position encoders")
+struct ARM64BlitEncoderTests {
+    // Independently assembled with Keystone 0.9.2's native C API.
+    @Test func `matches Keystone and rejects unencodable operands`() throws {
+        let cases: [(String, UInt32, Data?)] = [
+            ("ldrh", 0x7941_6A10, ARM64Encoder.encodeLdrHUnsignedOffset(rt: 16, rn: 16, offset: 180)),
+            ("ldr", 0x3DC0_1440, ARM64Encoder.encodeLoadStoreSIMD(load: true, quad: true, rt: 0, rn: 2, offset: 80)),
+            ("str", 0x3D80_17E0, ARM64Encoder.encodeLoadStoreSIMD(load: false, quad: true, rt: 0, rn: 31, offset: 80)),
+            ("ldr", 0xBD40_5440, ARM64Encoder.encodeLoadStoreSIMD(load: true, quad: false, rt: 0, rn: 2, offset: 84)),
+            ("str", 0xBD00_57E0, ARM64Encoder.encodeLoadStoreSIMD(load: false, quad: false, rt: 0, rn: 31, offset: 84)),
+            ("ucvtf", 0x1E23_0207, ARM64Encoder.encodeUcvtfSFromW(rd: 7, rn: 16)),
+            ("fsub", 0x1E20_38E0, ARM64Encoder.encodeFsubS(rd: 0, rn: 7, rm: 0)),
+        ]
+        for (mnemonic, word, encoded) in cases {
+            #expect(encoded == ARM64.encodeU32(word))
+            #expect(try ARM64Disassembler().disassembleOne(#require(encoded))?.mnemonic == mnemonic)
+        }
+        for offset: UInt32 in [1, 8192, .max] {
+            #expect(ARM64Encoder.encodeLdrHUnsignedOffset(rt: 0, rn: 0, offset: offset) == nil)
+        }
+        for quad in [false, true] {
+            let scale: UInt32 = quad ? 16 : 4
+            for offset in [scale - 1, scale * 4096] {
+                #expect(ARM64Encoder.encodeLoadStoreSIMD(load: true, quad: quad, rt: 0, rn: 0, offset: offset) == nil)
+            }
+        }
+        #expect(ARM64Encoder.encodeUcvtfSFromW(rd: 32, rn: 0) == nil)
+        #expect(ARM64Encoder.encodeFsubS(rd: 0, rn: 0, rm: 32) == nil)
     }
 }
 

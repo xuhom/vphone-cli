@@ -37,15 +37,18 @@ struct VPhoneLaunchpadNewMachineView: View {
     @State private var inspectedCustomSource: String?
     @State private var cloudOSSource = ""
     /// Run the release on its own cloudOS, where the research board stands in
-    /// for vphone600 and the kernelcache is mixed (`fw kernelcache`).
-    @State private var usesOwnCloudOS = false
-    /// The ipsw that stages a mix; vphone-cli does not ship one.
-    @AppStorage("KernelcacheIPSW") private var kernelcacheIPSW = ""
+    /// for vphone600 and the kernelcache is mixed (`fw kernelcache`), as
+    /// picked under Firmware; nil keeps the pairing's default
+    /// (`defaultsToOwnCloudOS(restoredSystem:)`).
+    @State private var ownCloudOSChoice: Bool?
     @State private var cpu = Self.defaultCPU
     @State private var memoryMB = Self.defaultMemoryMB
     @State private var diskSizeGB = Self.defaultDiskSizeGB
     @State private var network = Self.defaultNetwork
     @State private var patches = VPhoneLaunchpadPatchSelection()
+    /// The Irisin bootstrap and its first packages, installed once the new
+    /// machine has booted.
+    @State private var bootstrap = VPhoneLaunchpadBootstrapChoice()
     @State private var patchCatalog: VPhoneLaunchpadPatchCatalog?
     @State private var patchCatalogError: String?
     @State private var keepArtifacts = false
@@ -94,21 +97,25 @@ struct VPhoneLaunchpadNewMachineView: View {
             && VPhoneLaunchpadSlimming.warnsAboutServiceTrimming(iphoneSource: sources?.0 ?? "")
     }
 
+    /// Whether the pairing gets its own cloudOS when none is picked: only
+    /// for the Minimal preset on iOS 27 and later.
+    private var defaultsToOwnCloudOS: Bool {
+        selectedPairing?.defaultsToOwnCloudOS(restoredSystem: patches.customisesRestoredSystem) ?? false
+    }
+
+    private var usesOwnCloudOS: Bool {
+        ownCloudOSChoice ?? defaultsToOwnCloudOS
+    }
+
     /// The release's own cloudOS, when chosen and the pairing has one.
     private var ownCloudOS: VPhoneLaunchpadFirmwareCatalog.Image? {
         usesOwnCloudOS && !usesCustomSources ? selectedPairing?.matchingCloudOS : nil
     }
 
-    /// Whether `fw patch` rebuilds the kernelcache, which a 2.12.0 bundle
-    /// stages with the ipsw (a 2.12.1 one extracts natively): on
-    /// the release's own cloudOS, and always for a watch, whose kexts no
-    /// cloudOS kernelcache has.
+    /// Whether `fw patch` rebuilds the kernelcache: on the release's own
+    /// cloudOS, and always for a watch, whose kexts no cloudOS kernelcache has.
     private var rebuildsKernelcache: Bool {
         ownCloudOS != nil || !usesCustomSources && selectedGuest?.isWatch == true
-    }
-
-    private var hasKernelcacheIPSW: Bool {
-        FileManager.default.isExecutableFile(atPath: kernelcacheIPSW)
     }
 
     private var effectiveName: String {
@@ -187,13 +194,17 @@ struct VPhoneLaunchpadNewMachineView: View {
         return nil
     }
 
-    /// Whether a current template was built from the chosen device and
-    /// release; nil for custom IPSWs and until the template list is read.
+    /// Whether a current template was built from the chosen device, release
+    /// and cloudOS; nil for custom IPSWs and until the template list is read.
     private var templateAvailable: Bool? {
         guard !usesCustomSources, let guest, let pairing = selectedPairing, let templates = model.machines.templates else {
             return nil
         }
-        return templates.contains { !$0.stale && $0.key.device == guest && $0.key.iOSBuild == pairing.build }
+        let cloudOS = ownCloudOS ?? pairing.recommendedCloudOS
+        let others = catalog?.guests.flatMap(\.pairings).flatMap(\.cloudOSImages) ?? []
+        return templates.contains {
+            !$0.stale && $0.key.device == guest && $0.key.iOSBuild == pairing.build && $0.isBuilt(on: cloudOS, notOn: others)
+        }
     }
 
     private var canCreate: Bool {
@@ -248,6 +259,12 @@ struct VPhoneLaunchpadNewMachineView: View {
             applyGuestDefaults(previousProductType: previous)
             inspectedCustomSource = source
         }
+        // A cloudOS picked under Firmware is for that release and preset;
+        // the next one starts from its own default.
+        .onChange(of: pairing) { ownCloudOSChoice = nil }
+        .onChange(of: guest) { ownCloudOSChoice = nil }
+        .onChange(of: bundleVersion) { ownCloudOSChoice = nil }
+        .onChange(of: patches.customisesRestoredSystem) { ownCloudOSChoice = nil }
         .onChange(of: usesCustomSources) { previous, _ in
             applyGuestDefaults(previousProductType: previous ? customGuestProductType : selectedGuest?.productType)
         }
@@ -451,6 +468,15 @@ struct VPhoneLaunchpadNewMachineView: View {
         } else if let own = ownCloudOS {
             Text("On its own cloudOS, \(own.name): the kernelcache is rebuilt, which asks for administrator access once.")
                 .foregroundStyle(.secondary)
+        } else if let pairing = selectedPairing, pairing.needsCloudOS27(restoredSystem: patches.customisesRestoredSystem),
+                  (pairing.recommendedCloudOS.majorVersion ?? 0) < 27 {
+            if let own = pairing.matchingCloudOS {
+                Text("\(pairing.ios.name) does not start on \(pairing.recommendedCloudOS.name) with this preset. Choose \(own.name) in Advanced Options, or the Standard preset.")
+                    .foregroundStyle(.orange)
+            } else {
+                Text("\(pairing.ios.name) does not start on \(pairing.recommendedCloudOS.name) with this preset. Choose the Standard preset.")
+                    .foregroundStyle(.orange)
+            }
         } else if rebuildsKernelcache, let cloudOS = selectedPairing?.recommendedCloudOS.name {
             Text("With \(cloudOS): the kernelcache is rebuilt with the watch's kexts, which asks for administrator access once.")
                 .foregroundStyle(.secondary)
@@ -531,7 +557,9 @@ struct VPhoneLaunchpadNewMachineView: View {
             slimming != defaultSlimming,
             chosenVersion != nil && bundleVersion != model.bundles.defaultVersion,
             usesCustomSources,
+            !usesCustomSources && selectedPairing?.matchingCloudOS != nil && usesOwnCloudOS != defaultsToOwnCloudOS,
             patches != VPhoneLaunchpadPatchSelection(),
+            installsBootstrap.bootstrap,
             network != Self.defaultNetwork,
             !usesTemplate && keepArtifacts,
         ].count(where: \.self)
@@ -571,7 +599,9 @@ struct VPhoneLaunchpadNewMachineView: View {
             usesTemplate: usesTemplate,
             network: $network,
             patches: $patches,
+            bootstrap: $bootstrap,
             keepArtifacts: $keepArtifacts,
+            device: guestProductType,
             patchCatalog: patchCatalog,
             patchCatalogError: patchCatalogError,
             reloadPatches: { Task { await loadPatchCatalog() } },
@@ -633,18 +663,12 @@ struct VPhoneLaunchpadNewMachineView: View {
                 sourceField("Guest IPSW", $iphoneSource)
                 sourceField("cloudOS IPSW", $cloudOSSource)
             } else if let pairing = selectedPairing, let own = pairing.matchingCloudOS {
-                Picker("cloudOS", selection: $usesOwnCloudOS) {
+                Picker("cloudOS", selection: Binding(get: { usesOwnCloudOS }, set: { ownCloudOSChoice = $0 })) {
                     Text(verbatim: pairing.recommendedCloudOS.name).tag(false)
-                    Text(verbatim: own.name).tag(true)
-                }
-                if usesOwnCloudOS {
-                    sourceField("ipsw", $kernelcacheIPSW)
+                    Text("\(own.name), matching \(pairing.ios.name)").tag(true)
                 }
             } else {
                 LabeledContent("cloudOS", value: selectedPairing?.recommendedCloudOS.name ?? "—")
-                if rebuildsKernelcache {
-                    sourceField("ipsw", $kernelcacheIPSW)
-                }
             }
         } header: {
             Text("Firmware")
@@ -652,9 +676,9 @@ struct VPhoneLaunchpadNewMachineView: View {
             Text(usesCustomSources
                 ? "These two files replace the device and version chosen on the basic page."
                 : ownCloudOS != nil
-                ? "On its own cloudOS the release boots its own kernel, rebuilt with the vphone600 virtualisation kexts: it is staged as you, and the helper links it as root. The ipsw (with `kernel extract --kdk`) is only needed by a 2.12.0 Core Bundle."
+                ? "On its own cloudOS the release boots its own kernel, rebuilt with the vphone600 virtualisation kexts: it is staged as you, and the helper links it as root."
                 : rebuildsKernelcache
-                ? "A watch boots the cloudOS kernel rebuilt with its own kexts: it is staged as you, and the helper links it as root. The ipsw (with `kernel extract --kdk`) is only needed by a 2.12.0 Core Bundle."
+                ? "A watch boots the cloudOS kernel rebuilt with its own kexts: it is staged as you, and the helper links it as root."
                 : "The device and version are chosen on the basic page; cloudOS goes with them.")
                 .foregroundStyle(.secondary)
         }
@@ -797,7 +821,7 @@ struct VPhoneLaunchpadNewMachineView: View {
     }
 
     private var requiresStandaloneRestore: Bool {
-        VPhoneLaunchpadFirmwareCatalog.requiresStandaloneRestore(forDevice: guestProductType)
+        VPhoneLaunchpadMachine.requiresStandaloneRestore(for: guestProductType)
     }
 
     private func applyGuestDefaults(previousProductType: String?) {
@@ -863,6 +887,11 @@ struct VPhoneLaunchpadNewMachineView: View {
         }
     }
 
+    /// The bootstrap the toggles ask for, as the preset and the device allow it.
+    private var installsBootstrap: (bootstrap: Bool, packages: Bool) {
+        bootstrap.resolved(presetAllows: !patches.customisesRestoredSystem, device: guestProductType)
+    }
+
     private func create() {
         guard let (iphone, cloudOS) = sources, let bundleVersion else {
             return
@@ -885,7 +914,9 @@ struct VPhoneLaunchpadNewMachineView: View {
             keepArtifacts: keepArtifacts,
             usesTemplate: usesTemplate,
             slimming: slimming,
-            kernelcacheIPSW: rebuildsKernelcache && hasKernelcacheIPSW ? kernelcacheIPSW : nil,
+            installsBootstrap: installsBootstrap.bootstrap,
+            installsBootstrapPackages: installsBootstrap.packages,
+            bootstrapLayout: VPhoneLaunchpadBootstrapChoice.layout(device: guestProductType),
         )
         let pipeline = model.machines.create(options)
         model.machines.selection = [pipeline.machine]
@@ -1016,7 +1047,11 @@ struct VPhoneLaunchpadCreationView: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                VPhoneLaunchpadCommandInfoButton(command: "vphone-cli \(creation.command(for: step))")
+                // A step vphoned runs through vphone.sock has no command.
+                let command = creation.command(for: step)
+                if !command.isEmpty {
+                    VPhoneLaunchpadCommandInfoButton(command: "vphone-cli \(command)")
+                }
             }
         } label: {
             Label {

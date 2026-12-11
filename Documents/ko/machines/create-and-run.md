@@ -64,10 +64,13 @@ vphone-cli vm create myphone \
 
 ```sh
 vphone-cli vm launch myphone  # start the VM window and keep it running
+vphone-cli vm launch myphone --detach  # start it in its own session and return once vphoned answers
 vphone-cli vm stop myphone    # run from another terminal to stop it
 ```
 
 `vm launch`는 vphoned를 기다리지 않고 게스트를 시작하며, 데몬은 부팅 중에 연결됩니다. 가상 머신 창과 메뉴에서 홈 버튼과 전원 버튼, 앱 설치, 파일 탐색을 사용할 수 있습니다. `vm launch --headless`는 가상 머신 창과 메뉴 막대 없이 부팅합니다.
+
+`vm launch --detach [--timeout <seconds>]`는 가상 머신을 자체 세션에서 시작하므로 터미널을 닫아도 멈추지 않으며, vphoned를 기다립니다. `pid <n>`과 `log <path>`를 출력하고, 가상 머신의 출력을 `~/Library/Logs/vphone-launchpad/<name>.log`(기본값이 아닌 라이브러리에서는 `<name>-<digest>.log`. 시작할 때마다 비워지며, `vphone-launchpad-cli vm log <name>`가 읽는 파일입니다)에 덧붙인 뒤 `vphoned answered after <n>s`를 출력하고 0으로 종료합니다. 가상 머신이 먼저 종료되거나, 로그에 커널 패닉이 표시되거나, vphoned가 응답하기 전에 `--timeout`(기본값 300)이 지나면 1로 종료합니다. 패닉이나 타임아웃이 발생하면 가상 머신은 계속 실행되므로 `vphone-cli vm stop <name>`으로 중지하세요. 이미 사용 중인 머신은 거부되어 1로 종료하며, `--detach`는 `--dfu`와 함께 사용할 수 없습니다.
 
 다음은 모두 게스트를 정상적으로 종료합니다(vphoned `system.shutdown`).
 
@@ -78,7 +81,7 @@ vphone-cli vm stop myphone    # run from another terminal to stop it
 
 가상 머신은 게스트가 멈추면 종료되며, 15초가 지나도 멈추지 않으면 그때 종료됩니다. DFU 상태이거나 아직 시작 중인 게스트처럼 vphoned가 응답할 수 없는 게스트는 전원을 뽑은 것처럼 즉시 꺼집니다. Control-C를 한 번 더 누르면 기다리지 않고 끕니다.
 
-`vm stop`은 머신 자신의 프로세스인 `vphone-vm`과 Virtualization의 가상 머신 서비스에만 신호를 보냅니다. 크기를 측정하는 Launchpad, Spotlight, 백업 도구처럼 디스크를 열고 있는 다른 프로그램은 이름만 표시하고 그대로 둡니다.
+`vm stop`은 머신 자신의 프로세스인 `vphone-vm`과 Virtualization의 가상 머신 서비스에만 신호를 보냅니다. 크기를 측정하는 Launchpad, Spotlight, 백업 도구처럼 디스크를 열고 있는 다른 프로그램은 이름만 표시하고 그대로 둡니다. 머신이 SIGINT로 종료되었든 강제로 종료되었든, `vm stop`은 그 뒤 머신의 프로세스가 종료되어 디스크, SEP 저장소, nvram 파일과 제어 소켓을 놓을 때까지 약 3초(여기에 매번 확인하는 데 걸리는 시간이 더해집니다) 기다립니다. 그런 프로세스가 아직 남아 있거나 제어 소켓이 아직 사용 중이면 `vm stop`은 표준 오류에 그것을 표시하고 1로 종료하며, 그렇지 않으면 `stopped`를 출력하고 0으로 종료합니다.
 
 ## 제어 소켓
 
@@ -90,7 +93,24 @@ vphone-cli vm stop myphone    # run from another terminal to stop it
 printf '%s\n' '{"t":"rpc","method":"device.info","params":{}}' | nc -U ~/.vphone/machines/myphone/vphone.sock
 ```
 
-예를 들어 `input.key`에 `{"name":"cmd+v"}`를 보내면 붙여 넣고, `input.type`은 텍스트를 입력합니다. 이 작업 흐름은 SSH나 VNC 엔드포인트를 설치하지 않습니다. HTTP와 WebSocket으로 접근하려면 [자동화 API](automation-api.md)를 참고하세요.
+예를 들어 `input.key`에 `{"name":"cmd+v"}`를 보내면 붙여 넣고, `input.type`은 텍스트를 입력합니다. 이 작업 흐름은 SSH나 VNC 엔드포인트를 설치하지 않습니다. HTTP와 WebSocket으로 접근하려면 [자동화 API](automation-api.md)를 참고하세요. 게스트의 메모리를 저장하려면 `memory.dump`를 보냅니다. [메모리 덤프](memory-dumps.md)를 참고하세요.
+
+## 일시 정지 및 재개
+
+일시 정지하면 게스트가 그 자리에서 멈춥니다. 앱, 시계, 네트워크 연결은 재개할 때까지 기다리며, 그동안 Mac의 프로세서는 쓰이지 않습니다. 게스트는 메모리를 유지하지만 가상 머신이 실행되는 동안에만 그렇습니다. 일시 정지 상태는 저장되지 않습니다.
+
+- 가상 머신 창에서 **Device > Pause Guest**를 선택하고, 계속하려면 **Device > Resume Guest**를 선택합니다.
+- 터미널에서는 `vphone-cli vm pause myphone`과 `vphone-cli vm resume myphone`을 사용합니다.
+- [제어 소켓](#제어-소켓)에서는 `{"t":"pause"}`와 `{"t":"resume"}`을 보냅니다.
+
+게스트가 일시 정지된 동안에는 다음과 같습니다.
+
+- 화면이 어두워지고 창의 부제목에 '일시 정지됨'이 표시됩니다. 탭, 키, 포인터는 게스트에 전달되지 않으므로 재개할 때 늦게 도착하는 입력이 없습니다.
+- `rpc`, `screenshot`, `push`처럼 vphoned가 필요한 요청은 실패하며 게스트가 일시 정지되었다고 알립니다.
+- 일시 정지할 때 이미 진행 중이던 요청(파일 `push` 등)은 게스트를 기다립니다. 일시 정지가 2분을 넘으면 실패하므로 재개한 뒤 다시 보내세요.
+- [메모리 덤프](memory-dumps.md)는 그대로 저장할 수 있습니다. 게스트는 일시 정지된 채로 있고, 덤프에는 일시 정지한 시점의 게스트가 담깁니다.
+
+게스트가 재개되면 시계가 다시 Mac의 시간으로 맞춰집니다. 일시 정지된 가상 머신을 위의 방법 중 하나로 중지하면 먼저 재개하므로, 게스트는 정상적으로 종료됩니다. 일시 정지가 길어지면 iPhone이 오래 잠자기 상태였을 때처럼 게스트가 연결해 있던 서버의 시간 제한을 넘을 수 있습니다.
 
 ## 각 단계를 직접 실행하기
 

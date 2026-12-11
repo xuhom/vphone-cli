@@ -64,10 +64,13 @@ Before patching, creation prepares the firmware: a temporary cloudOS restore sup
 
 ```sh
 vphone-cli vm launch myphone  # start the VM window and keep it running
+vphone-cli vm launch myphone --detach  # start it in its own session and return once vphoned answers
 vphone-cli vm stop myphone    # run from another terminal to stop it
 ```
 
-`vm launch` starts the guest without waiting for vphoned; the daemon connects during boot. The VM window and menu provide Home and power keys, app installation and file browsing. `vm launch --headless` boots without a VM window or menu bar.
+Plain `vm launch` starts the guest without waiting for vphoned; the daemon connects during boot. The VM window and menu provide Home and power keys, app installation and file browsing. `vm launch --headless` boots without a VM window or menu bar.
+
+`vm launch --detach [--timeout <seconds>]` starts the VM in its own session, so closing the terminal does not stop it, and waits for vphoned. It prints `pid <n>` and `log <path>`, appends the VM's output to `~/Library/Logs/vphone-launchpad/<name>.log` (`<name>-<digest>.log` for a non-default library; truncated at each launch, the file `vphone-launchpad-cli vm log <name>` reads), then `vphoned answered after <n>s` and exits 0. It exits 1 if the VM exits first, or if the log shows a kernel panic or `--timeout` (default 300) passes before vphoned answers. A panic or timeout leaves the VM running; stop it with `vphone-cli vm stop <name>`. A machine already in use is refused with exit 1, and `--detach` is unavailable with `--dfu`.
 
 These all shut the guest down cleanly (vphoned `system.shutdown`):
 
@@ -78,7 +81,7 @@ These all shut the guest down cleanly (vphoned `system.shutdown`):
 
 The VM ends once the guest has stopped, or after 15 seconds if it has not. A guest vphoned cannot answer for, such as one in DFU or still starting up, is turned off at once, as pulling the power would. A second Control-C turns it off without waiting.
 
-`vm stop` only signals the machine's own processes, `vphone-vm` and Virtualization's VM service. Another program that has the disk open, such as Launchpad measuring its size, Spotlight or a backup tool, is named and left running.
+`vm stop` only signals the machine's own processes, `vphone-vm` and Virtualization's VM service. Another program that has the disk open, such as Launchpad measuring its size, Spotlight or a backup tool, is named and left running. Whether the machine quit on SIGINT or was killed, `vm stop` then waits about 3 seconds, plus the time each lookup takes, for its processes to exit and release the machine's disk, SEP storage and nvram files and its control socket. If one of those processes or the control socket is still there, `vm stop` names it on stderr and exits 1; otherwise it prints `stopped` and exits 0.
 
 ## Control socket
 
@@ -90,7 +93,24 @@ Besides `tap`, `swipe`, `key` and `screenshot`, an `rpc` request calls any vphon
 printf '%s\n' '{"t":"rpc","method":"device.info","params":{}}' | nc -U ~/.vphone/machines/myphone/vphone.sock
 ```
 
-For example, `input.key` with `{"name":"cmd+v"}` pastes, and `input.type` types text. This workflow installs no SSH or VNC endpoint. For HTTP and WebSocket access, see [Automation API](automation-api.md).
+For example, `input.key` with `{"name":"cmd+v"}` pastes, and `input.type` types text. This workflow installs no SSH or VNC endpoint. For HTTP and WebSocket access, see [Automation API](automation-api.md). To save the guest's memory, send `memory.dump`; see [Memory Dumps](memory-dumps.md).
+
+## Pause and resume
+
+Pausing stops the guest where it is: its apps, its clock and its network connections wait until you resume it, and the Mac's processors are free meanwhile. The guest keeps its memory, but only for as long as the VM runs; a pause is not saved.
+
+- In the VM window, choose **Device > Pause Guest**, and **Device > Resume Guest** to carry on.
+- In Terminal: `vphone-cli vm pause myphone` and `vphone-cli vm resume myphone`.
+- On the [control socket](#control-socket): `{"t":"pause"}` and `{"t":"resume"}`.
+
+While the guest is paused:
+
+- Its display is dimmed and the window's subtitle says Paused. Taps, keys and the pointer are not passed on, so nothing arrives late when it resumes.
+- Requests that need vphoned, such as `rpc`, `screenshot` or `push`, fail and say that the guest is paused.
+- A request already under way when you pause, such as a file `push`, waits for the guest. If the pause lasts longer than two minutes, it fails; send it again after resuming.
+- A [memory dump](memory-dumps.md) still works. The guest stays paused, and the dump holds it as it stood.
+
+When the guest resumes, its clock is set to the Mac's again. Stopping a paused VM in any of the ways above resumes it first, so the guest still shuts down cleanly. A long pause can outlast the timeouts of servers the guest was connected to, as a long sleep of an iPhone would.
 
 ## Run each stage by hand
 

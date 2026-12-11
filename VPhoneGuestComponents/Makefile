@@ -40,10 +40,10 @@ VCAMCAPTURED_INPUTS := $(call find_headers,$(VCAM_HEADER_DIRS)) \
 	$(call find_folders,$(VCAM_HEADER_DIRS))
 VCAMCAPTURED_INCLUDE_FLAGS := $(addprefix -I,$(call find_folders,VCamCaptured) $(VCAM_SHARED_DIRS))
 LAUNCHHOOK := $(STAGE)/launchhook/launchdhook-vphone.dylib
-LAUNCHHOOK_SOURCES := $(wildcard LaunchHook/*.c) Shared/RootHideLoaderLinks.c Shared/VPhoneX1Spawn.c Shared/VPhoneMachPortsCompat.c
+LAUNCHHOOK_SOURCES := $(wildcard LaunchHook/*.c) Shared/RootHideDylibSignature.c Shared/RootHideLoaderLinks.c Shared/VPhoneX1Spawn.c Shared/VPhoneMachPortsCompat.c
 LAUNCHHOOK_INCLUDES := $(wildcard LaunchHook/*.h LaunchHook/*.inc Shared/*.h)
 SYSTEMHOOK := $(STAGE)/systemhook/SystemHook-vphone.dylib
-SYSTEMHOOK_SOURCES := $(wildcard SystemHook/*.c) $(wildcard FlutterRemapFix/*.c) Shared/RootHideLoaderLinks.c Shared/VPhoneX1Spawn.c Shared/VPhoneMachPortsCompat.c LaunchHook/VPhoneMachMessage.c MISFix/MISFixDetour.c
+SYSTEMHOOK_SOURCES := $(wildcard SystemHook/*.c) $(wildcard FlutterRemapFix/*.c) Shared/RootHideDylibSignature.c Shared/RootHideLoaderLinks.c Shared/VPhoneX1Spawn.c Shared/VPhoneMachPortsCompat.c LaunchHook/VPhoneMachMessage.c MISFix/MISFixDetour.c
 SYSTEMHOOK_INCLUDES := $(wildcard SystemHook/*.h SystemHook/*.inc FlutterRemapFix/*.h Shared/*.h) MISFix/MISFixDetour.h MISFix/MISFixConditionalBranch.h MISFix/MISFixConfig.h
 # libmis is not a framework and has no header; the iPhoneOS SDK does ship
 # libmis.tbd, so the interposed symbols bind two-level like any other import
@@ -106,6 +106,17 @@ HINGE := $(STAGE)/hinge/libvphonehinge.dylib
 HINGE_SOURCES := $(call find_sources,Hinge) MISFix/MISFixDetour.c MISFix/MISFixConfig.c
 HINGE_INPUTS := $(call find_headers,Hinge) $(call find_folders,Hinge) MISFix/MISFixDetour.h \
 	MISFix/MISFixConditionalBranch.h MISFix/MISFixConfig.h
+# Raw-HCI transport for bluetoothd; see BTHCITransport/libvphonebthci.c.
+BTHCI := $(STAGE)/bthci/libvphonebthci.dylib
+BTHCI_SOURCES := $(call find_sources,BTHCITransport)
+BTHCI_INPUTS := $(call find_headers,BTHCITransport) $(call find_folders,BTHCITransport)
+
+# PV frame decoder compatibility lives only in videocodecd. Its private entry
+# points are discovered from the selected guest cache during cfw installation.
+VIDEODECODE := $(STAGE)/videodecode/libvphonevideodecode.dylib
+VIDEODECODE_SOURCES := $(call find_sources,VideoDecodeFix) MISFix/MISFixDetour.c MISFix/MISFixConfig.c
+VIDEODECODE_INPUTS := $(call find_headers,VideoDecodeFix) $(call find_folders,VideoDecodeFix) \
+	MISFix/MISFixDetour.h MISFix/MISFixConditionalBranch.h MISFix/MISFixConfig.h
 # The SpringBoard guard that lets the foldable product identity survive on a
 # single-display guest. See FoldGuard/libvphonefoldguard.m.
 FOLDGUARD := $(STAGE)/foldguard/libvphonefoldguard.dylib
@@ -228,14 +239,14 @@ GPU_DYNAMIC_LOOKUP_SYMS := \
 VIRTIOSOUND := $(STAGE)/virtiosound/VPhoneVirtIOSound.driver
 VIRTIOSOUND_SOURCES := $(wildcard VirtIOSound/*.m VirtIOSound/*.c)
 VIRTIOSOUND_INCLUDES := $(wildcard VirtIOSound/*.h) VirtIOSound/Info.plist VirtIOSound/AudioServerDriver.tbd
-ARTIFACTS := $(IOS16DESKTOP) $(IOS16MIGRATION) $(IOS17DESKTOP) $(CAMFIX) $(VCAMCAPTURED) $(LAUNCHHOOK) $(SYSTEMHOOK) $(MISFIX) $(HAPTICSFIX) $(BATTERYHEALTHFIX) $(DEVICEHUBFIX) $(DEVICENAME) $(PREFSFIX) $(SIGNINFIX) $(GYROSCOPE) $(ACCELEROMETER) $(HINGE) $(FOLDGUARD) $(FOLDDISPLAY) $(ATTITUDE) $(HOMEPODDISPLAY) $(CRYPTEXSTAGING) $(HOMEPODPERSONA) $(HOMEPODMISFIX) $(HOMEPODSETUP) $(TVSETUPFOCUS) $(GPU_PLUGIN) $(VIRTIOSOUND) $(VISIONOSIPC) $(VISIONOSPREFERENCES)
+ARTIFACTS := $(IOS16DESKTOP) $(IOS16MIGRATION) $(IOS17DESKTOP) $(CAMFIX) $(VCAMCAPTURED) $(LAUNCHHOOK) $(SYSTEMHOOK) $(MISFIX) $(HAPTICSFIX) $(BATTERYHEALTHFIX) $(DEVICEHUBFIX) $(DEVICENAME) $(PREFSFIX) $(SIGNINFIX) $(GYROSCOPE) $(ACCELEROMETER) $(HINGE) $(BTHCI) $(FOLDGUARD) $(FOLDDISPLAY) $(ATTITUDE) $(VIDEODECODE) $(HOMEPODDISPLAY) $(CRYPTEXSTAGING) $(HOMEPODPERSONA) $(HOMEPODMISFIX) $(HOMEPODSETUP) $(TVSETUPFOCUS) $(GPU_PLUGIN) $(VIRTIOSOUND) $(VISIONOSIPC) $(VISIONOSPREFERENCES)
 PLISTS := $(STAGE)/camfix/libcamfix.plist $(STAGE)/vcamcaptured/libvcamcaptured.plist \
 	$(STAGE)/misfix/libmisfix.plist
 GPU_PROVENANCE := $(STAGE)/gpu/README.md
 
 # Directory timestamps also catch files removed from the wildcard inputs.
 
-.PHONY: all gpu package test-loader-links test-injection-environment test-devicename test-vcam-dataplane test-virtiosound test-x1-lowering clean
+.PHONY: all gpu package test-loader-links test-roothide-dylib-signature test-injection-environment test-devicename test-vcam-dataplane test-virtiosound test-x1-lowering clean
 
 all: $(ARTIFACTS) $(PLISTS) $(GPU_PROVENANCE)
 
@@ -274,7 +285,7 @@ gpu: $(GPU_PLUGIN)
 
 package: all
 	@rm -f $(ARCHIVE)
-	@/usr/bin/tar -cf $(ARCHIVE) -C $(STAGE) ios16desktop ios16migration ios17desktop camfix vcamcaptured launchhook systemhook misfix hapticsfix batteryhealthfix devicehubfix devicename prefsfix signinfix gyroscope accelerometer hinge foldguard attitude homepoddisplay cryptexstaging homepodpersona homepodmisfix homepodsetup tvsetupfocus gpu virtiosound folddisplay visionosipc visionospreferences
+	@/usr/bin/tar -cf $(ARCHIVE) -C $(STAGE) ios16desktop ios16migration ios17desktop camfix vcamcaptured launchhook systemhook misfix hapticsfix batteryhealthfix devicehubfix devicename prefsfix signinfix gyroscope accelerometer hinge bthci foldguard attitude videodecode homepoddisplay cryptexstaging homepodpersona homepodmisfix homepodsetup tvsetupfocus gpu virtiosound folddisplay visionosipc visionospreferences
 	@echo "Packaged $(ARCHIVE)"
 
 test-loader-links:
@@ -282,6 +293,12 @@ test-loader-links:
 	/usr/bin/clang -Wall -Wextra -Werror -o $(OUT)/RootHideLoaderLinksTests \
 		Tests/RootHideLoaderLinksTests.c Shared/RootHideLoaderLinks.c
 	@$(OUT)/RootHideLoaderLinksTests
+
+test-roothide-dylib-signature:
+	@mkdir -p $(OUT)
+	/usr/bin/clang -Wall -Wextra -Werror -fsanitize=address,undefined -o $(OUT)/RootHideDylibSignatureTests \
+		Tests/RootHideDylibSignatureTests.c Shared/RootHideDylibSignature.c
+	@$(OUT)/RootHideDylibSignatureTests
 
 test-injection-environment:
 	@mkdir -p $(OUT)
@@ -352,7 +369,7 @@ test-vcam-dataplane:
 		-framework CoreGraphics
 	@$(OUT)/VCamDataPlaneTests
 
-$(STAGE)/camfix $(STAGE)/vcamcaptured $(STAGE)/launchhook $(STAGE)/systemhook $(STAGE)/misfix $(STAGE)/hapticsfix $(STAGE)/batteryhealthfix $(STAGE)/devicehubfix $(STAGE)/devicename $(STAGE)/prefsfix $(STAGE)/signinfix $(STAGE)/gyroscope $(STAGE)/accelerometer $(STAGE)/hinge $(STAGE)/foldguard $(STAGE)/folddisplay $(STAGE)/attitude $(STAGE)/gpu $(STAGE)/virtiosound:
+$(STAGE)/camfix $(STAGE)/vcamcaptured $(STAGE)/launchhook $(STAGE)/systemhook $(STAGE)/misfix $(STAGE)/hapticsfix $(STAGE)/batteryhealthfix $(STAGE)/devicehubfix $(STAGE)/devicename $(STAGE)/prefsfix $(STAGE)/signinfix $(STAGE)/gyroscope $(STAGE)/accelerometer $(STAGE)/hinge $(STAGE)/bthci $(STAGE)/foldguard $(STAGE)/folddisplay $(STAGE)/attitude $(STAGE)/gpu $(STAGE)/virtiosound:
 	@mkdir -p $@
 
 $(CAMFIX): $(CAMFIX_SOURCES) $(CAMFIX_INPUTS) | $(STAGE)/camfix
@@ -423,6 +440,30 @@ $(HAPTICSFIX): $(HAPTICSFIX_SOURCES) $(HAPTICSFIX_INCLUDES) HapticsFix | $(STAGE
 		-Wl,-not_for_dyld_shared_cache
 	@codesign --force --sign - $@
 
+$(STAGE)/videodecode:
+	@mkdir -p $@
+
+$(VIDEODECODE): $(VIDEODECODE_SOURCES) $(VIDEODECODE_INPUTS) Makefile | $(STAGE)/videodecode
+	# Admission follows the guest cache, including older compatible userlands.
+	$(CLANG) -arch arm64e -miphoneos-version-min=16.0 -Os -DNDEBUG -fobjc-arc -fblocks -Wall -Wextra -Werror -IMISFix -dynamiclib \
+		-install_name /usr/lib/libvphonevideodecode.dylib -o $@ $(VIDEODECODE_SOURCES) \
+		-framework Foundation -framework VideoToolbox -framework CoreMedia -Wl,-not_for_dyld_shared_cache
+	@codesign --force --sign - $@
+
+.PHONY: test-video-decode-flow test-video-decode-hooks
+test-video-decode-flow:
+	@mkdir -p $(OUT)
+	xcrun --sdk macosx clang -fblocks -Wall -Wextra -Werror -IVideoDecodeFix \
+		-o $(OUT)/VideoDecodeFlowTests Tests/VideoDecodeFlowTests.c VideoDecodeFix/VPVideoDecodeFlow.c
+	@$(OUT)/VideoDecodeFlowTests
+
+test-video-decode-hooks:
+	@mkdir -p $(OUT)
+	xcrun --sdk macosx clang -Os -fobjc-arc -fblocks -Wall -Wextra -Werror -IMISFix \
+		-o $(OUT)/VideoDecodeHooksTests Tests/VideoDecodeHooksTests.m VideoDecodeFix/VPVideoDecodeFlow.c \
+		-framework Foundation -framework VideoToolbox -framework CoreMedia
+	@$(OUT)/VideoDecodeHooksTests
+
 $(BATTERYHEALTHFIX): $(BATTERYHEALTHFIX_SOURCES) $(BATTERYHEALTHFIX_INCLUDES) BatteryHealthFix | $(STAGE)/batteryhealthfix
 	$(CLANG) $(GUEST_C_FLAGS) -dynamiclib \
 		-install_name /usr/lib/libbatteryhealthfix.dylib \
@@ -484,6 +525,13 @@ $(HINGE): $(HINGE_SOURCES) $(HINGE_INPUTS) | $(STAGE)/hinge
 		-framework Foundation -Wl,-not_for_dyld_shared_cache
 	@codesign --force --sign - $@
 
+$(BTHCI): $(BTHCI_SOURCES) $(BTHCI_INPUTS) | $(STAGE)/bthci
+	$(CLANG) -arch arm64e -miphoneos-version-min=18.0 -Os \
+		-Wall -Wextra -Werror -Wno-unused-parameter -dynamiclib \
+		-install_name /usr/lib/libvphonebthci.dylib -o $@ $(BTHCI_SOURCES) \
+		-Wl,-not_for_dyld_shared_cache
+	@codesign --force --sign - $@
+
 $(FOLDGUARD): $(FOLDGUARD_SOURCES) $(FOLDGUARD_INPUTS) | $(STAGE)/foldguard
 	$(CLANG) $(COMMON_FLAGS) -Wall -Wextra -Werror -Wno-unused-parameter -dynamiclib \
 		-install_name /usr/lib/libvphonefoldguard.dylib -o $@ $(FOLDGUARD_SOURCES) \
@@ -538,6 +586,18 @@ test-hinge-sweep:
 	$(CC) -std=c11 -Wall -Wextra -Werror -o $(OUT)/HingeSweepTests \
 		Tests/HingeSweepTests.c Hinge/VPhoneHingeSweep.c -lm
 	@$(OUT)/HingeSweepTests
+
+.PHONY: test-bthci
+test-bthci:
+	@mkdir -p $(OUT)
+	$(CC) -std=c11 -Wall -Wextra -Werror -o $(OUT)/BTHCITransportTests -IBTHCITransport \
+		Tests/BTHCITransportTests.c BTHCITransport/VPhoneBTHCILocator.c \
+		BTHCITransport/VPhoneBTHCIQueue.c -lm
+	@$(OUT)/BTHCITransportTests
+	$(CC) -std=c11 -Wall -Wextra -Werror -o $(OUT)/BTHCIShimTests -IBTHCITransport \
+		Tests/BTHCIShimTests.c BTHCITransport/VPhoneBTHCILocator.c \
+		BTHCITransport/VPhoneBTHCIQueue.c -lm
+	@$(OUT)/BTHCIShimTests
 
 $(ATTITUDE): $(ATTITUDE_SOURCES) $(ATTITUDE_INPUTS) | $(STAGE)/attitude
 	$(CLANG) -arch arm64e -miphoneos-version-min=18.0 -Os -fobjc-arc \
@@ -743,6 +803,16 @@ test-vcam-source-scan:
 		Tests/VCamSourceScanTests.c VCamCaptured/Synthetic/VCamSourceScan.c
 	@$(OUT)/VCamSourceScanTests
 
+# Host proof harness for the camera identity table and the "cams" header key
+# vphoned, libvcamcaptured and libcamfix share.
+.PHONY: test-vcam-cameras
+test-vcam-cameras:
+	@mkdir -p $(OUT)
+	xcrun --sdk macosx clang -x objective-c -fobjc-arc -O1 -Wall -Wextra -Werror \
+		-IVCamCaptured -framework Foundation \
+		-o $(OUT)/VCamCameraIndexTests Tests/VCamCameraIndexTests.c
+	@$(OUT)/VCamCameraIndexTests
+
 # Host proof harness for camera-session weak registration during teardown.
 .PHONY: test-camfix-session-reference
 test-camfix-session-reference:
@@ -824,6 +894,18 @@ test-ios18-gpu:
 	xcrun --sdk macosx clang -Wall -Wextra -Werror -fsanitize=address,undefined -ISystemHook \
 		-o $(OUT)/IOS18GPUTransportTest Tests/IOS18GPUTransportTest.c SystemHook/VPhoneIOS18GPUTransport.c
 	@$(OUT)/IOS18GPUTransportTest
+
+.PHONY: test-paravirt-encoder
+test-paravirt-encoder:
+	@mkdir -p $(OUT)
+	xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
+		-DVP_PARAVIRT_MOCK_DRIVER -dynamiclib \
+		-o $(OUT)/ParavirtEncoderMockDriver.dylib Tests/ParavirtEncoderEndEncodingTests.m \
+		-framework Foundation -framework Metal
+	xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
+		-o $(OUT)/ParavirtEncoderEndEncodingTests Tests/ParavirtEncoderEndEncodingTests.m SystemHook/VPhoneParavirtEncoder.c \
+		-framework Foundation -framework Metal
+	@$(OUT)/ParavirtEncoderEndEncodingTests $(OUT)/ParavirtEncoderMockDriver.dylib
 
 .PHONY: test-mach-ports-compat
 test-mach-ports-compat: $(MACHPORTS_STAMP)

@@ -4,7 +4,7 @@
 
 ## インストール
 
-1. 仮想マシンのウィンドウのメニューバーで **Apps > Install Bootstrap…** を選び、レイアウトとして **roothide** を選択します（**rootless** は非推奨です）。仮想マシンに Irisin がインストールされます。
+1. 仮想マシンのウィンドウのメニューバーで **Apps > Install Bootstrap…** を選び、レイアウトとして **roothide** を選択します（**rootless** は非推奨です）。仮想マシンに Irisin がインストールされます。**Also install OwnGoal Bootstrap for vphone** にチェックを入れたまま（デフォルト）にすると、続けて手順 2 も行います。
 2. Irisin で **OwnGoal Packages** リポジトリを開き、**OwnGoal Bootstrap for vphone**（`owngoal-bootstrap-vphone`）を探して **Bootstrap Install** でインストールします。
 3. この初回のインストール後は、ほかのパッケージを通常どおりインストールできます。
 
@@ -22,6 +22,8 @@ vphone-cli vm create myphone --bootstrap roothide ...
 ```
 
 `--bootstrap roothide` は、新しいマシンの初回起動中に手順 1 と 2 を行います。Irisin をインストールし、Irisin が推奨するリポジトリから `irisin-cli` を通じて `owngoal-bootstrap-vphone` を Bootstrap Install でインストールします。手順 2 には、`irisin-cli install` が `--repository` と `--bootstrap-install` に対応している Irisin が必要です。
+
+Launchpad では、新規マシンの **Patches** ページの **Package Environment** に同じ 2 つの手順があります。**Install the bootstrap** と **Install the OwnGoal bootstrap package** で、マシンの起動後に vphoned を通じて実行されます。パッケージのチェックボックスはブートストラップのチェックボックスが必要です。カーネルにパッチを当てずシステムを再シールするプリセット（**Minimal**、**Apple Watch**）ではどちらも使えません。Apple TV、HomePod、HomeView のゲストは、Irisin の Apple TV 版パッケージに `irisin-cli` が含まれないため、ブートストラップのみを導入できます。
 
 ## 削除
 

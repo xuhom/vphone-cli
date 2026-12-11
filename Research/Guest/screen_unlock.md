@@ -46,7 +46,10 @@ passcode-free guest, and it needs a private entitlement. Both were dropped.
    `com.apple.springboard.hasBlankedScreen` (IcliKit's `lockState()`). Until
    `com.apple.springboard.finishedstartup` is non-zero these read
    "unlocked, lit" no matter what will show, so at startup it waits for that
-   notification before trusting them.
+   notification before trusting them. Even after it, a single read can still
+   catch "unlocked, lit" for a moment before the Lock Screen is raised, so an
+   "already unlocked" reading is trusted only when a second read a poll later
+   corroborates it; a locked or dark reading is acted on from one read.
 2. Not locked, only dark: `SBSUndimScreen`, and done. This lights the display
    with no toggle and needs no entitlement (it is what icli's `wake` calls).
 3. Locked: if dark, `SBSUndimScreen` first so the next step lands on a live
@@ -123,6 +126,27 @@ second and calls `screen.unlock` again when the Lock Screen appears, for up to
 Device › Unlock at Startup in the VM window checked itself, wrote
 `unlocksAtStartup = true` to config.plist at once, left the running guest
 locked, and the next start unlocked it.
+
+### The clock set at connect (2026-12-10)
+
+The host sets the guest's clock to the Mac's time (`time.clock`) as vphoned
+connects, the same moment it unlocks at startup. vphoned timed `screen.unlock`
+on the wall clock, so on a guest that booted hours behind (timed starts from
+the last time it ran) the jump ended the unlock at once. Three iPad16,1 guests
+(iPadOS 27.0.1, cloudOS 26.4) restarted by a bundle upgrade logged
+`[clock] guest was 138572.6 s behind`, then `[unlock] could not unlock the
+guest at startup: the Lock Screen did not dismiss in time`, and stayed locked
+for hours; a locked guest refuses app launches, so their app never came back.
+
+Reproduced on `unlockclock-ipad` (same device and builds) through the
+`--api-listen` API, which, unlike `vphone.sock`, runs requests side by side:
+lock with `input.button power`, send `time.clock` with the Mac's time plus
+138000 s, and `screen.unlock` 1.0–1.2 s later, which is when timed applies the
+offer. vphoned before the fix answered "the Lock Screen did not dismiss in
+time" 9 times out of 9, and once left the guest locked; with the fix (deadlines
+on `DispatchTime`) it unlocked 12 times out of 12. The host now also retries a
+failed unlock at startup up to three times within its 90 s window, for guests
+still on an older vphoned.
 
 Setting a passcode on `unlockpr-iphone` through Settings did not work. The
 new-passcode pad there takes four digits (its field reads "0 of 4 values

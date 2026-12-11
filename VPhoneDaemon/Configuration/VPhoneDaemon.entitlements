@@ -21,6 +21,8 @@
 	<true/>
 	<key>com.apple.lsapplicationworkspace.rebuildappdatabases</key>
 	<true/>
+	<key>com.apple.managedconfiguration.feature-setting.maxInactivity</key>
+	<true/>
 	<key>com.apple.powerd.lowpowermode.allow</key>
 	<true/>
 	<key>com.apple.Pasteboard.background-access</key>
@@ -330,6 +332,8 @@
 	<key>com.apple.private.security.storage.trustd</key>
 	<true/>
 	<key>com.apple.private.security.storage.trustd-private</key>
+	<true/>
+	<key>modify-anchor-certificates</key>
 	<true/>
 	<key>com.apple.private.security.storage.universalaccess</key>
 	<true/>

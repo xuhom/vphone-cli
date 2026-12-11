@@ -14,6 +14,9 @@ struct VPhoneVirtualMachineCommand: ParsableCommand {
             VPhoneVirtualMachineNewCommand.self,
             VPhoneVirtualMachineConfigCommand.self,
             VPhoneVirtualMachineNetworkCommand.self,
+            VPhoneVirtualMachinePauseCommand.self,
+            VPhoneVirtualMachineResumeCommand.self,
+            VPhoneVirtualMachineCACommand.self,
             VPhoneVirtualMachineLeasesCommand.self,
             VPhoneVirtualMachineRenameCommand.self,
             VPhoneVirtualMachineDeleteCommand.self,
@@ -159,12 +162,17 @@ struct VPhoneVirtualMachineInfoCommand: ParsableCommand {
         } else {
             print("name:  \(report.name)")
             print("cpu:   \(report.cpuCount)")
-            print("mem:   \(report.memoryMB) MB")
+            if let minMB = report.minimumMemoryMB {
+                print("mem:   \(report.memoryMB) MB (elastic min \(minMB) MB)")
+            } else {
+                print("mem:   \(report.memoryMB) MB")
+            }
             print("disk:  \(report.diskSizeBytes) bytes")
-            print("net:   \(describeNetwork(report.network))")
+            print("net:   \(VPhoneNetworking.describe(report.network))")
             print("unlock: \(report.unlocksAtStartup ? "on" : "off")")
             print("location: \(report.syncsHostLocation ? "on" : "off")")
             print("developer tunnel: \(report.holdsDeveloperTunnel ? "on" : "off")")
+            print("hardware bluetooth: \(report.usesHardwareBluetooth ? "on" : "off")\(report.capturesBluetooth ? ", capture" : "")")
             print("rom:   \(VPhoneBootROMOption.describe(bundle))")
             print("seprom: \(VPhoneSEPROMOption.describe(bundle))")
             if let snapshots = try? VPhoneMachineSnapshots.list(of: bundle), !snapshots.isEmpty {
@@ -277,6 +285,8 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
     @Argument(help: "VM name") var name: String?
     @Option(name: .shortAndLong, help: "CPU cores") var cpu: UInt?
     @Option(name: .shortAndLong, help: "Memory (MB)") var memory: UInt64?
+    @Option(name: .long, help: "Elastic VirtIO balloon memory floor in MB (>= 2048, <= memory), or off")
+    var memoryMin: String?
     @Option(name: [.customShort("n"), .long], help: "Network mode: nat | bridged | tunnel | none") var network: String?
     @Option(name: .long, help: "Host interface to bridge (bridged mode; auto-picks first if omitted)")
     var bridgeInterface: String?
@@ -310,18 +320,75 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
     var rom: String?
     @Option(name: .long, help: VPhoneSEPROMOption.help)
     var seprom: String?
+    @Option(name: .long, help: "Redirect tunnel-mode guest TCP through a SOCKS5 proxy: socks5://user:pass@host:port")
+    var intercept: String?
+    @Flag(name: .long, help: "Stop redirecting guest TCP through a proxy")
+    var noIntercept = false
+    @Flag(name: .long, help: "Drop guest UDP/443 so QUIC apps fall back to interceptable TCP")
+    var interceptBlockQuic = false
+    @Flag(name: .long, help: "Stop dropping guest UDP/443")
+    var noInterceptBlockQuic = false
+    @Flag(name: .long, help: "Carry guest UDP through the --intercept proxy (needs UDP ASSOCIATE)")
+    var interceptUdp = false
+    @Flag(name: .long, help: "Stop carrying guest UDP through the proxy")
+    var noInterceptUdp = false
+    @Option(name: .long, help: "Carry guest DNS through the --intercept proxy to this resolver, e.g. 1.1.1.1")
+    var interceptDns: String?
+    @Flag(name: .long, help: "Stop carrying guest DNS through the proxy")
+    var noInterceptDns = false
+    @Flag(name: .long, help: "Give the guest a USB Bluetooth dongle from the Mac at boot")
+    var hardwareBluetooth = false
+    @Flag(name: .long, help: "Stop giving the guest a USB Bluetooth dongle")
+    var noHardwareBluetooth = false
+    @Flag(name: .long, help: "Record the guest's Bluetooth HCI traffic to bluetooth-hci.btsnoop")
+    var bluetoothCapture = false
+    @Flag(name: .long, help: "Stop recording the guest's Bluetooth HCI traffic")
+    var noBluetoothCapture = false
 
     @Option(name: .long, help: "Duo startup display: outer | inner (fixed expanded display, next boot)")
     var duoDisplay: String?
 
     func run() throws {
         let name = try VPhoneVirtualMachineSelection.resolveExisting(name, in: lib.library)
+        let currentBundle = try lib.library.bundle(named: name)
+        let priorManifest = currentBundle.manifest
+        let priorNetwork = priorManifest.networkConfig
+        let parsedMinMemory = try memoryMin.map { try Self.parseMinimumMemoryMB($0) }
+        let effectiveMemoryMB = memory ?? (priorManifest.memorySize / (1024 * 1024))
+        let effectiveMinMemoryMB: UInt64? = if let parsedMinMemory {
+            parsedMinMemory
+        } else {
+            priorManifest.minimumMemorySize.map { $0 / (1024 * 1024) }
+        }
+        if let effectiveMinMemoryMB, effectiveMinMemoryMB > effectiveMemoryMB {
+            throw ValidationError("--memory-min (\(effectiveMinMemoryMB) MB) cannot exceed --memory (\(effectiveMemoryMB) MB).")
+        }
         let edit = try networkEdit(vmName: name)
         let duoMode = try duoDisplay.map { value in
             guard let mode = VPhoneVirtualMachineManifest.DuoDisplayMode(rawValue: value.lowercased()) else {
                 throw ValidationError("--duo-display must be outer or inner")
             }
             return mode
+        }
+        let bluetooth = try bluetoothEdit()
+        // Resolve interception in the edit layer so a bad value or a tunnel-only
+        // violation is a usage error (exit 2) before any write, and so the
+        // proxying-disabled / plaintext-credential signals are available below.
+        var interceptResult = VPhoneNetworking.InterceptResolution(
+            intercept: priorNetwork.intercept, interceptBlockQUIC: priorNetwork.blockQUIC,
+            interceptUDP: priorNetwork.udp, interceptDNS: priorNetwork.interceptDNS,
+            proxyingDisabled: false, plaintextCredentialWarning: false,
+        )
+        if !edit.isEmpty {
+            do {
+                interceptResult = try VPhoneNetworking.resolveInterceptEdit(
+                    current: priorNetwork, edit: edit, newMode: edit.mode ?? priorNetwork.mode,
+                )
+            } catch let error as VPhoneNetworkingError {
+                throw ValidationError(error.description)
+            } catch let error as VPhoneVirtualMachineManifest.NetworkConfig.InterceptParseError {
+                throw ValidationError(error.description)
+            }
         }
         let unlocks = try unlockAtStartup.map { try Self.parseSwitch($0, option: "--unlock-at-startup") }
         let syncsLocation = try syncHostLocation.map { try Self.parseSwitch($0, option: "--sync-host-location") }
@@ -331,11 +398,14 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
             in: lib.library,
             cpuCount: cpu,
             memoryMB: memory,
+            minimumMemoryMB: parsedMinMemory,
             networkEdit: edit,
             unlocksAtStartup: unlocks,
             syncsHostLocation: syncsLocation,
             duoDisplayMode: duoMode,
             holdsDeveloperTunnel: holdsTunnel,
+            hardwareBluetooth: bluetooth.hardware,
+            bluetoothCapture: bluetooth.capture,
         )
         var current = updated
         if let rom {
@@ -347,9 +417,31 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
             print("SEP ROM: \(VPhoneSEPROMOption.describe(current)), from the next start")
         }
         let m = updated.manifest
+        // Leaving tunnel mode dropped a prior intercept rather than failing.
+        if interceptResult.proxyingDisabled {
+            FileHandle.standardError.write(Data("proxying disabled (requires tunnel mode)\n".utf8))
+        }
+        // A literal proxy password is accepted, but warn about its exposure.
+        if interceptResult.plaintextCredentialWarning {
+            FileHandle.standardError.write(Data((VPhoneNetworking.plaintextInterceptPasswordWarning + "\n").utf8))
+        }
+        // An intercept-field change needs a restart to take effect; note it on
+        // stderr so stdout stays the machine-readable summary.
+        if interceptResult.takesEffectNextStart {
+            FileHandle.standardError.write(Data("intercept settings take effect on next VM start\n".utf8))
+        }
+        if bluetooth.capture != nil {
+            FileHandle.standardError.write(Data("bluetooth capture takes effect on next VM start\n".utf8))
+        }
+        VPhonePatchPresetStore.warnOnBluetoothMismatch(updated)
+        let memDesc = if let minBytes = m.minimumMemorySize {
+            "\(m.memorySize / (1024 * 1024)) MB (elastic min \(minBytes / (1024 * 1024)) MB)"
+        } else {
+            "\(m.memorySize / (1024 * 1024)) MB"
+        }
         print(
-            "updated \(updated.name): \(m.cpuCount) CPU, \(m.memorySize / (1024 * 1024)) MB, "
-                + "net=\(describeNetwork(m.networkConfig))",
+            "updated \(updated.name): \(m.cpuCount) CPU, \(memDesc), "
+                + "net=\(VPhoneNetworking.describe(m.networkConfig))",
         )
     }
 
@@ -403,7 +495,72 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
         case "on": edit.localHostName = .some(VPhoneNetworking.localHostName(forVMName: vmName))
         default: edit.localHostName = .some(mdns)
         }
+        if intercept != nil, noIntercept {
+            throw ValidationError("--intercept and --no-intercept cannot be combined.")
+        }
+        // The value's grammar, tunnel-only rule and redacted usage error are
+        // the edit layer's (VPhoneNetworking.resolveInterceptEdit, the same
+        // guard plan() uses); run() surfaces them. Here we only record intent.
+        if let intercept {
+            edit.intercept = .some(intercept)
+        } else if noIntercept {
+            edit.intercept = .some(nil)
+        }
+        if interceptBlockQuic, noInterceptBlockQuic {
+            throw ValidationError("--intercept-block-quic and --no-intercept-block-quic cannot be combined.")
+        }
+        if interceptBlockQuic {
+            edit.interceptBlockQUIC = true
+        } else if noInterceptBlockQuic {
+            edit.interceptBlockQUIC = false
+        }
+        do {
+            try VPhoneNetworking.validateInterceptFlagPairs(
+                interceptUDP: interceptUdp, noInterceptUDP: noInterceptUdp,
+                interceptDNS: interceptDns, noInterceptDNS: noInterceptDns,
+            )
+        } catch let error as VPhoneNetworkingError {
+            throw ValidationError(error.description)
+        }
+        if interceptUdp {
+            edit.interceptUDP = true
+        } else if noInterceptUdp {
+            edit.interceptUDP = false
+        }
+        if let interceptDns {
+            edit.interceptDNS = .some(interceptDns)
+        } else if noInterceptDns {
+            edit.interceptDNS = .some(nil)
+        }
         return edit
+    }
+
+    /// The hardware Bluetooth and capture switches: true, false, or nil when
+    /// neither flag of a pair is given.
+    private func bluetoothEdit() throws -> (hardware: Bool?, capture: Bool?) {
+        do {
+            return try VPhoneBluetoothFlags.resolve(
+                hardware: hardwareBluetooth, noHardware: noHardwareBluetooth,
+                capture: bluetoothCapture, noCapture: noBluetoothCapture)
+        } catch let conflict as VPhoneBluetoothFlags.Conflict {
+            throw ValidationError(conflict.description)
+        }
+    }
+
+    static func parseMinimumMemoryMB(_ raw: String) throws -> UInt64? {
+        switch raw.lowercased() {
+        case "off", "none", "0":
+            return nil
+        default:
+            guard let mb = UInt64(raw) else {
+                throw ValidationError("--memory-min expects a size in MB (e.g. 4096) or off.")
+            }
+            let minAllowedMB = VPhoneVirtualMachineManifest.minimumAllowedElasticMemorySize / (1024 * 1024)
+            guard mb >= minAllowedMB else {
+                throw ValidationError("--memory-min must be at least \(minAllowedMB) MB, or off.")
+            }
+            return mb
+        }
     }
 
     static func parseSwitch(_ value: String, option: String) throws -> Bool {
@@ -428,37 +585,6 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
             throw ValidationError("Unknown network mode '\(s)'. Use nat, bridged, tunnel, or none.")
         }
     }
-}
-
-/// One line: mode, then whatever is set beyond it.
-func describeNetwork(_ net: VPhoneVirtualMachineManifest.NetworkConfig) -> String {
-    var parts = [net.mode == .bridged ? "bridged(\(net.bridgeInterface ?? "?"))" : net.mode.rawValue]
-    if !net.macAddress.isEmpty {
-        parts.append("mac \(net.macAddress)")
-    }
-    if let ipv4 = net.ipv4 {
-        var address = "ip \(ipv4.address)/\(ipv4.prefixLength)"
-        if let router = ipv4.router {
-            address += " gw \(router)"
-        }
-        if let dns = ipv4.dns, !dns.isEmpty {
-            address += " dns \(dns.joined(separator: ","))"
-        }
-        parts.append(address)
-    }
-    if let forwards = net.portForwards, !forwards.isEmpty {
-        parts.append("forward \(forwards.map(\.description).joined(separator: " "))")
-    }
-    if let name = net.localHostName {
-        parts.append("mdns \(name).local")
-    }
-    if net.resolvesMacName == false {
-        parts.append("mac-name off")
-    }
-    if net.mode == .nat, !VPhoneNetworking.reachesPeers(net) {
-        parts.append("nat-peers off")
-    }
-    return parts.joined(separator: ", ")
 }
 
 // MARK: - rename

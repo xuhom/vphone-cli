@@ -1,6 +1,7 @@
 #include "../Shared/InjectionEnvironment.h"
 #include "../Shared/AttitudeProcess.h"
 #include "../Shared/JetsamLimits.h"
+#include "../Shared/RootHideDylibSignature.h"
 #include "../Shared/RootHideLoaderLinks.h"
 #include "../Shared/VPhoneX1Spawn.h"
 #include <crt_externs.h>
@@ -20,6 +21,8 @@ static int vpInXPCProxy;
 static int vpInBootstrap;
 extern void vpInstallSurfaceAdapter(void);
 extern void vpInstallIOS18GPUTransport(void);
+extern void vpInstallParavirtEncoderEndEncoding(void);
+extern void vpInstallIOS17AstronomyBackground(const char *marker);
 extern void vpUseIOS18SafariSoftwareRendering(void);
 extern bool vpUsesIOS17GPUTransport(void);
 
@@ -128,6 +131,10 @@ static VPInjectionEnvironment vpPrepareChild(const char *path, char *const envp[
     if (vpIsInjectionTarget(path) || vpIsMISFixTarget(path) || vpIsDeviceHubFixTarget(path) ||
         vpIsDeviceNameTarget(path)) {
         vpPrepareLoaderLink(path);
+        // xpcproxy is one-shot (launchd already ran the cached check right before
+        // spawning it); skip its cold walk and keep root-shell/daemon spawners covered.
+        if (geteuid() == 0 && !vpInXPCProxy && vpIsInjectionTarget(path))
+            vpEnsureRootHideTweakSignatures(getenv("VPHONE_JB_ROOT"));
         char names[96];
         vpDescribeInsertedLibraries(&libraries, names, sizeof(names));
         char decision[160];
@@ -182,11 +189,13 @@ static int vpExecve(const char *path, char *const argv[], char *const envp[]) {
 #define VP_GYROSCOPE_HOOK "/usr/lib/libvphonegyro.dylib"
 #define VP_ACCELEROMETER_HOOK "/usr/lib/libvphoneaccelerometer.dylib"
 #define VP_HINGE_HOOK "/usr/lib/libvphonehinge.dylib"
+#define VP_BTHCI_HOOK "/usr/lib/libvphonebthci.dylib"
 #define VP_FOLD_GUARD "/usr/lib/libvphonefoldguard.dylib"
 // The Duo's inner display: published by backboardd, resolved and shown by
 // SpringBoard. See FoldDisplay/libvphonefolddisplay.m.
 #define VP_FOLD_DISPLAY "/usr/lib/libvphonefolddisplay.dylib"
 #define VP_ATTITUDE_HOOK "/usr/lib/libvphoneattitude.dylib"
+#define VP_VIDEO_DECODE_HOOK "/usr/lib/libvphonevideodecode.dylib"
 #define VP_AVFOUNDATION "/System/Library/Frameworks/AVFoundation.framework/AVFoundation"
 // The haptics fix rides the same route and needs no loader of its own. See
 // HapticsFix/libhapticsfix.c for what it answers and why SpringBoard is the
@@ -243,10 +252,14 @@ __attribute__((constructor)) static void vpLogProcess(void) {
     // The iOS 17 driver can load SystemHook while Metal is registering devices.
     if (vpUsesIOS17GPUTransport()) {
         vpInstallIOS18GPUTransport();
+        vpInstallParavirtEncoderEndEncoding();
+        if (strcmp(getprogname(), "AegirPoster") == 0)
+            vpInstallIOS17AstronomyBackground("/usr/lib/vphone-ios17-astronomy-background");
         return;
     }
     vpInstallSurfaceAdapter();
     vpInstallIOS18GPUTransport();
+    vpInstallParavirtEncoderEndEncoding();
     // Request cross-boot reuse at constructor entry: libCoreFSCache normally
     // invalidates Metal caches when the boot session changes. Preserve an
     // explicit environment setting. See Research/Guest/gpu_acceleration.md.
@@ -289,6 +302,10 @@ __attribute__((constructor)) static void vpLogProcess(void) {
     if (strcmp(name, "vphoned") == 0 || strcmp(name, "logd") == 0 ||
         strcmp(name, "notifyd") == 0 || strcmp(name, "usermanagerd") == 0)
         return;
+    if (strcmp(path, "/usr/libexec/videocodecd") == 0) {
+        vpLoadLibrary("video-decoder", VP_VIDEO_DECODE_HOOK);
+        return;
+    }
     if (vpIsCameraDaemon(path)) {
         vpLoadLibrary("camera-hook", VP_CAMERA_DAEMON_HOOK);
         return;
@@ -302,6 +319,10 @@ __attribute__((constructor)) static void vpLogProcess(void) {
     }
     if (vpIsLocationd(path)) {
         vpLoadLibrary("hinge-hook", VP_HINGE_HOOK);
+        return;
+    }
+    if (vpPathHasSuffix(path, "/usr/sbin/bluetoothd")) {
+        vpLoadLibrary("bthci", VP_BTHCI_HOOK);
         return;
     }
     // libcamfix installs its hooks only when AVFCapture loads, so it is
@@ -345,6 +366,23 @@ __attribute__((constructor)) static void vpLogProcess(void) {
     // dlopen is not a spawn: link TweakLoader's dependency directories, such
     // as usr/lib/ellekit, before dyld looks for them.
     vpEnsureRootHideLoaderLink(loader, root);
+    // Ensure TweakLoader and its in-root dependencies carry CS_ADHOC (or a
+    // real CMS signature) before dlopen. Under txm-cfw-executable_remap,
+    // CMS-less ldid libraries under /private/var/containers/Bundle/ classify
+    // as type 5 and are killed by TXM selector 38 in higher-trust hosts.
+    if (access(loader, R_OK) == 0) {
+        char failedPath[PATH_MAX] = {0};
+        int signatureStatus = vpPrepareRootHideDylib(loader, root, failedPath, sizeof(failedPath));
+        if (signatureStatus != 0) {
+            int logFd = vpOpenLog("vphone-systemhook.log");
+            if (logFd >= 0) {
+                dprintf(logFd, "pid=%d tweakloader=%s skipped=incompatible-signature target=%s errno=%d\n",
+                        getpid(), loader, failedPath[0] ? failedPath : loader, signatureStatus);
+                close(logFd);
+            }
+            return;
+        }
+    }
     vpLoadLibrary("tweakloader", loader);
 }
 

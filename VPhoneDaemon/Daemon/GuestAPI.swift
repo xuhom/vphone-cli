@@ -50,98 +50,123 @@ enum GuestAPI {
         return nic ?? ipv4.first { $0.hasPrefix("192.") } ?? ipv4.first ?? ipv6.first
     }
 
+    private static let cachedOSName: String =
+        GuestRuntimePlatform.isVisionOS ? "visionOS" : GuestRuntimePlatform.productName
+
+    private static let cachedIOSVersion: String = {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+    }()
+
+    private static let cachedMachine: String = GuestVirtualAudioProduct.machine()
+
+    private static let cachedVisionOSCapabilities: [String] =
+        GuestRuntimePlatform.visionOSCapabilities + scriptCapabilities() + visionOSImmersionCapabilities
+
+    private static let cachedIOSPrefixCapabilities: [String] = [
+        "touch",
+        "touch2",
+        "touch_edge",
+        "hid",
+        "apps",
+        "ota_system_apps",
+        "url",
+        "files",
+        "clipboard",
+        "location",
+        "keychain",
+        "keychain_edit",
+        "ipa_install",
+        "bootstrap_install",
+        "bootstrap_packages",
+        "bootstrap_uninstall",
+        "port_forward",
+        "camera",
+        "screenshot",
+        "device_info",
+        "display",
+        "display_layout",
+        "display_capture_active",
+        "display_orientation",
+        "display_auto_lock",
+        "device_pose",
+        "screen_unlock",
+        "audio",
+        "input_gestures",
+        "ui_inspection",
+        "processes",
+        "services",
+        "service_profile",
+        "service_kickstart",
+        "logs",
+        "network_capture",
+        "app_details",
+        "system_app_removal",
+        "system_control",
+        "system_shutdown",
+        "file_tools",
+        "apfs_snapshots",
+        "files_app_drop",
+        "packages",
+        "environment_update",
+        "udid_override",
+        "setup_skip",
+        "setup_settle",
+        "network_ipv4",
+        "network_hostname",
+        "device_name",
+        "network_static_names",
+        "network_resolve",
+        "timezone",
+        "clock",
+        "audio_host_latency",
+        "motion_gyroscope",
+        "motion_gyroscope_toggle",
+        "motion_attitude",
+        "methods",
+    ]
+
+    private static let cachedIOSSuffixCapabilities: [String] =
+        scriptCapabilities() + GuestHomePodDisplay.capabilities
+            + GuestHomePodDebug.capabilities + GuestHomeViewDistance.capabilities + GuestCryptex.capabilities
+
+    private static let cachedIOSCapabilitiesWithoutPointer: [String] =
+        cachedIOSPrefixCapabilities + cachedIOSSuffixCapabilities
+
+    private static let cachedIOSCapabilitiesWithPointer: [String] =
+        cachedIOSPrefixCapabilities + ["pointer_scroll", "pointer_buttons"] + cachedIOSSuffixCapabilities
+
     static func health() -> [String: Any] {
         let ip = preferredAddress(networkInfo()["addresses"] as? [String] ?? [])
-        let version = ProcessInfo.processInfo.operatingSystemVersion
+        let capabilities = GuestRuntimePlatform.isVisionOS
+            ? cachedVisionOSCapabilities
+            : (hasPointerCapabilities() ? cachedIOSCapabilitiesWithPointer : cachedIOSCapabilitiesWithoutPointer)
         return [
             "name": "vphoned",
             "api_version": 1,
             "status": "ok",
-            "os": GuestRuntimePlatform.isVisionOS ? "visionOS" : GuestRuntimePlatform.productName,
+            "os": cachedOSName,
             "binary_hash": binaryHash,
             "instance": instance,
-            "ios": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)",
+            "ios": cachedIOSVersion,
             "ip": ip ?? "",
             "setup_pending": GuestRuntimePlatform.isVisionOS ? false : setupAssistantPending(),
             "mobilegestalt_restart_pending": GuestMobileGestaltCache.restartPending(),
-            "capabilities": GuestRuntimePlatform.isVisionOS ? (GuestRuntimePlatform.visionOSCapabilities + scriptCapabilities() + visionOSImmersionCapabilities) : [
-                "touch",
-                "touch2",
-                "touch_edge",
-                "hid",
-                "apps",
-                "ota_system_apps",
-                "url",
-                "files",
-                "clipboard",
-                "location",
-                "keychain",
-                "keychain_edit",
-                "ipa_install",
-                "bootstrap_install",
-                "bootstrap_packages",
-                "bootstrap_uninstall",
-                "port_forward",
-                "camera",
-                "screenshot",
-                "device_info",
-                "display",
-                "display_layout",
-                "display_capture_active",
-                "display_orientation",
-                "display_auto_lock",
-                "device_pose",
-                "screen_unlock",
-                "audio",
-                "input_gestures",
-                "ui_inspection",
-                "processes",
-                "services",
-                "service_profile",
-                "service_kickstart",
-                "logs",
-                "network_capture",
-                "app_details",
-                "system_app_removal",
-                "system_control",
-                "system_shutdown",
-                "file_tools",
-                "apfs_snapshots",
-                "files_app_drop",
-                "packages",
-                "environment_update",
-                "udid_override",
-                "setup_skip",
-                "setup_settle",
-                "network_ipv4",
-                "network_hostname",
-                "device_name",
-                "network_static_names",
-                "network_resolve",
-                "timezone",
-                "clock",
-                "audio_host_latency",
-                "motion_gyroscope",
-                "motion_gyroscope_toggle",
-                "motion_attitude",
-                "methods",
-            ] + pointerCapabilities() + scriptCapabilities() + GuestHomePodDisplay.capabilities
-                + GuestHomePodDebug.capabilities + GuestHomeViewDistance.capabilities + GuestCryptex.capabilities,
+            "capabilities": capabilities,
         ]
     }
 
     /// iPadOS accepts a pointing device directly. iPhones normally need
     /// AssistiveTouch, but may explicitly opt in to host pointer forwarding.
     /// Advertising the transport does not promise that iOS consumes it.
-    private static func pointerCapabilities() -> [String] {
-        let machine = GuestVirtualAudioProduct.machine()
-        if machine.hasPrefix("iPad") { return ["pointer_scroll", "pointer_buttons"] }
-        guard machine.hasPrefix("iPhone"),
+    private static func hasPointerCapabilities() -> Bool {
+        if cachedMachine.hasPrefix("iPad") { return true }
+        guard cachedMachine.hasPrefix("iPhone"),
               let preference = try? readPreference(domain: "com.vphone.vphoned", key: "iPhonePointerEnabled"),
               preference["type"] as? String == "bool",
               preference["value"] as? Bool == true
-        else { return [] }
-        return ["pointer_scroll", "pointer_buttons"]
+        else { return false }
+        return true
     }
 
     static func execute(method: String, params: [String: Any]) throws -> [String: Any] {
@@ -237,7 +262,7 @@ enum GuestAPI {
         case .appsLaunch:
             let id = try string(params, "bundle_id")
             if let url = params["url"] as? String {
-                _ = try openAppURL(url, bundleID: id)
+                _ = try openURLChecked(url, bundleID: id, approve: params["approve"] as? Bool ?? false)
             } else {
                 let before = try runningApps()["apps"] as? [[String: Any]] ?? []
                 let wasRunning = before.contains { $0["bundle_id"] as? String == id }
@@ -291,7 +316,11 @@ enum GuestAPI {
                 "source": front["source"] ?? "",
             ]
         case .appsOpenUrl:
-            return try openAppURL(string(params, "url"), bundleID: params["bundle_id"] as? String)
+            return try openURLChecked(
+                string(params, "url"),
+                bundleID: params["bundle_id"] as? String,
+                approve: params["approve"] as? Bool ?? false,
+            )
         case .appsInstall:
             let path = try string(params, "path")
             let certificate = params["cert_path"] as? String ?? ""
@@ -651,5 +680,52 @@ enum GuestAPI {
         case .move: 1
         case .up: 3
         }
+    }
+
+    private static let schemeApprovalDomain = "com.apple.launchservices.schemeapproval"
+    private static let schemeApprovalPrefix = "/private/var/root/Library/Caches/vphoned-->"
+
+    /// True when LaunchServices registers `bundleID` as an Apple (System) app,
+    /// which iOS never asks "Open in app?" about. A missing class, record or
+    /// error counts as not exempt.
+    private static func isPromptExempt(_ bundleID: String) -> Bool {
+        guard let cls = NSClassFromString("LSApplicationRecord"),
+              let allocated = (cls as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue()
+        else { return false }
+        let selector = NSSelectorFromString("initWithBundleIdentifier:allowPlaceholder:error:")
+        guard allocated.responds(to: selector) else { return false }
+        typealias Init = @convention(c) (AnyObject, Selector, NSString, Bool, UnsafeMutablePointer<NSError?>?) -> Unmanaged<AnyObject>?
+        let imp = unsafeBitCast(class_getMethodImplementation(type(of: allocated), selector), to: Init.self)
+        var error: NSError?
+        guard let record = imp(allocated, selector, bundleID as NSString, false, &error)?.takeRetainedValue() as? NSObject,
+              error == nil
+        else { return false }
+        return record.value(forKey: "isAppleInternal") as? Bool ?? false
+    }
+
+    /// Open `url`, working around iOS's "Open in app?" alert for third-party
+    /// apps, which blocks the open until someone answers it. Without a
+    /// `bundleID` this is a plain open. With one, an Apple-exempt app or an
+    /// already approved scheme opens normally; `approve` first stores the
+    /// per-scheme approval; anything else fires the open in the background so
+    /// the alert appears and replies at once, telling the caller to tap Open.
+    private static func openURLChecked(_ url: String, bundleID: String?, approve: Bool) throws -> [String: Any] {
+        guard let bundleID else { return try openAppURL(url, bundleID: nil) }
+        guard let scheme = URL(string: url)?.scheme, !scheme.isEmpty else {
+            throw GuestAPIError.invalidRequest(
+                "url needs a scheme when bundle_id is given: \(url)",
+                hint: "Pass a full URL such as https://example.com/ or amazon://",
+            )
+        }
+        let key = schemeApprovalPrefix + scheme
+        if !isPromptExempt(bundleID) {
+            if approve {
+                _ = try writePreference(domain: schemeApprovalDomain, key: key, value: .string(bundleID))
+            } else if (try? readPreference(domain: schemeApprovalDomain, key: key))?["value"] as? String != bundleID {
+                DispatchQueue.global().async { _ = try? openAppURL(url, bundleID: bundleID) }
+                return ["url": url, "bundle_id": bundleID, "msg": "You must tap Open on the phone"]
+            }
+        }
+        return try openAppURL(url, bundleID: bundleID).merging(["msg": "URL launched"]) { $1 }
     }
 }

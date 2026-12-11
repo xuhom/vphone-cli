@@ -64,10 +64,13 @@ vphone-cli vm create myphone \
 
 ```sh
 vphone-cli vm launch myphone  # start the VM window and keep it running
+vphone-cli vm launch myphone --detach  # start it in its own session and return once vphoned answers
 vphone-cli vm stop myphone    # run from another terminal to stop it
 ```
 
 `vm launch` は vphoned を待たずにゲストを起動します。デーモンは起動中に接続します。仮想マシンのウィンドウとメニューには、ホームボタンと電源ボタン、アプリのインストール、ファイルの閲覧の機能があります。`vm launch --headless` は、仮想マシンのウィンドウとメニューバーなしで起動します。
+
+`vm launch --detach [--timeout <seconds>]` は仮想マシンを独自のセッションで起動するため、ターミナルを閉じても停止せず、vphoned を待ちます。`pid <n>` と `log <path>` を表示し、仮想マシンの出力を `~/Library/Logs/vphone-launchpad/<name>.log`（デフォルト以外のライブラリでは `<name>-<digest>.log`。起動のたびに切り詰められ、`vphone-launchpad-cli vm log <name>` が読むファイルです）に追記し、その後 `vphoned answered after <n>s` を表示して 0 で終了します。仮想マシンが先に終了した場合、ログにカーネルパニックが表示された場合、または vphoned が応答する前に `--timeout`（デフォルト 300）が過ぎた場合は 1 で終了します。パニックやタイムアウトでは仮想マシンは動作したままになります。`vphone-cli vm stop <name>` で停止してください。すでに使用中のマシンは拒否されて 1 で終了し、`--detach` は `--dfu` と併用できません。
 
 次のどの操作でも、ゲストは正常にシステム終了します（vphoned の `system.shutdown`）。
 
@@ -78,7 +81,7 @@ vphone-cli vm stop myphone    # run from another terminal to stop it
 
 仮想マシンは、ゲストが停止した時点、または停止しない場合は 15 秒後に終了します。DFU 中や起動途中など、vphoned が応答できない状態のゲストは、電源を抜いたときのようにすぐに電源が切られます。Control-C をもう一度押すと、待たずに電源を切ります。
 
-`vm stop` がシグナルを送るのは、そのマシン自身のプロセス、つまり `vphone-vm` と Virtualization の仮想マシンサービスだけです。サイズを計測中の Launchpad、Spotlight、バックアップツールなど、ディスクを開いているほかのプログラムは、名前が表示されるだけで実行されたままになります。
+`vm stop` がシグナルを送るのは、そのマシン自身のプロセス、つまり `vphone-vm` と Virtualization の仮想マシンサービスだけです。サイズを計測中の Launchpad、Spotlight、バックアップツールなど、ディスクを開いているほかのプログラムは、名前が表示されるだけで実行されたままになります。マシンが SIGINT で終了した場合も強制終了された場合も、`vm stop` はその後、マシンのプロセスが終了してディスク、SEP ストレージ、nvram のファイルと制御ソケットを解放するまで、約 3 秒（それに加えて毎回の確認にかかる時間）待ちます。そのようなプロセスがまだ残っているか、制御ソケットがまだ使用中であれば、`vm stop` は標準エラーにそれを表示して 1 で終了します。そうでなければ `stopped` と表示して 0 で終了します。
 
 ## 制御ソケット
 
@@ -90,7 +93,24 @@ vphone-cli vm stop myphone    # run from another terminal to stop it
 printf '%s\n' '{"t":"rpc","method":"device.info","params":{}}' | nc -U ~/.vphone/machines/myphone/vphone.sock
 ```
 
-たとえば、`input.key` に `{"name":"cmd+v"}` を渡すとペーストし、`input.type` でテキストを入力します。この処理では SSH や VNC のエンドポイントはインストールされません。HTTP と WebSocket でアクセスするには、[自動化 API](automation-api.md) をご覧ください。
+たとえば、`input.key` に `{"name":"cmd+v"}` を渡すとペーストし、`input.type` でテキストを入力します。この処理では SSH や VNC のエンドポイントはインストールされません。HTTP と WebSocket でアクセスするには、[自動化 API](automation-api.md) をご覧ください。ゲストのメモリを保存するには `memory.dump` を送ります。[メモリダンプ](memory-dumps.md)をご覧ください。
+
+## 一時停止と再開
+
+一時停止すると、ゲストはその場で止まります。アプリ、時計、ネットワーク接続は再開するまで待機し、その間 Mac のプロセッサは使われません。ゲストはメモリを保持しますが、それは仮想マシンが動作している間だけです。一時停止した状態は保存されません。
+
+- 仮想マシンのウィンドウで **Device > Pause Guest** を選びます。続けるには **Device > Resume Guest** を選びます。
+- ターミナルでは `vphone-cli vm pause myphone` と `vphone-cli vm resume myphone` を使います。
+- [制御ソケット](#制御ソケット)では `{"t":"pause"}` と `{"t":"resume"}` を送ります。
+
+ゲストが一時停止している間は、次のようになります。
+
+- 画面が暗くなり、ウィンドウのサブタイトルに「一時停止中」と表示されます。タップ、キー、ポインタはゲストに渡されないため、再開したときに遅れて届く入力はありません。
+- `rpc`、`screenshot`、`push` など vphoned を必要とするリクエストは失敗し、ゲストが一時停止中であることを伝えます。
+- 一時停止したときにすでに実行中だったリクエスト（ファイルの `push` など）はゲストを待ちます。一時停止が 2 分を超えると失敗するので、再開後にもう一度送ってください。
+- [メモリダンプ](memory-dumps.md)は引き続き保存できます。ゲストは一時停止したままで、ダンプには一時停止した時点のゲストが記録されます。
+
+ゲストを再開すると、その時計は再び Mac の時刻に合わせられます。一時停止中の仮想マシンを上記のいずれかの方法で停止すると、まず再開されるため、ゲストは正常にシステム終了します。長い一時停止は、iPhone を長くスリープさせた場合と同じように、ゲストが接続していたサーバのタイムアウトを超えることがあります。
 
 ## 各段階を手動で実行する
 

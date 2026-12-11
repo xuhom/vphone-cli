@@ -77,6 +77,7 @@ struct KernelCacheMixerTests {
         #expect(bases.map(\.id) == [
             "18.1_22B83", "18.2.1_22C161", "18.3.1_22D72", "18.5_22F76", "18.6_22G86", "18.7.2_22H124", "18.7_22H20",
             "26.4_23E246", "26.5_23F77", "26.6_23G71", "26.7_23H20", "27.2_24B119", "homepod_26.5_23L471", "watch_26.4_23T240",
+            "watch_27.2_24S116",
         ])
         for base in bases {
             #expect(FileManager.default.fileExists(atPath: base.symbolsURL.path), "\(base.id)")
@@ -100,6 +101,19 @@ struct KernelCacheMixerTests {
         #expect(Set(shared.map(\.id)) == ["26.4_23E246", "watch_26.4_23T240"])
         #expect(watch.kextSources == ["watch7c_26.4_23T240", "base", "vphone600_26.4_23E5207q"])
         #expect(try Self.recipes.donor(id: "watch7c_26.4_23T240").cloudOSSource == nil)
+    }
+
+    @Test("watchOS 27.2 links its kexts against the cloudOS 27.2 kernel of the iPhone recipe")
+    func watch272Recipe() throws {
+        let watch = try #require(try Self.recipes.bases().first { $0.id == "watch_27.2_24S116" })
+        #expect(watch.guest == "watch")
+        let shared = try Self.recipes.bases().filter { $0.kernel.matches(sha: watch.kernel.sha256) }
+        #expect(Set(shared.map(\.id)) == ["27.2_24B119", "watch_27.2_24S116"])
+        #expect(watch.kextSources == ["watch7c_27.2_24S116", "base", "vphone600_26.4_23E5207q"])
+        #expect(try Self.recipes.donor(id: "watch7c_27.2_24S116").cloudOSSource == nil)
+        let identifiers = try watch.kextIdentifiers()
+        #expect(!identifiers.contains("com.apple.filesystems.hfs.kext"))
+        #expect(identifiers.contains("com.apple.security.Image4"))
     }
 
     @Test("A HomePod links its own kexts against the 26.5 research kernel, with the security-monitor kexts of the base and the virtual machine's gPTP")
@@ -162,6 +176,50 @@ struct KernelCacheMixerTests {
         let slice = try KernelCollectionToolchain.arm64eSlice(of: binary)
         #expect(slice.le32(0) == 0xFEED_FACF && slice.le32(4) == 0x0100_000C && slice.le32(8) & 0xFF == 2)
         #expect(KernelCollectionToolchain.kmutilVersion(of: slice) == KernelCollectionToolchain.hostKmutilVersion)
+    }
+
+    @Test("X1-only hosts fall back to dyld_shared_cache_arm64e_x1 and extract arm64e.x1 slices")
+    func arm64eX1ToolchainSupport() throws {
+        let dir = "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"
+        let standard = try KernelCollectionToolchain.hostSharedCacheSelection(directories: [dir]) {
+            $0 == "\(dir)/dyld_shared_cache_arm64e" || $0 == "\(dir)/dyld_shared_cache_arm64e_x1"
+        }
+        #expect(standard.subtype == .arm64e && standard.url.lastPathComponent == "dyld_shared_cache_arm64e")
+
+        let x1Only = try KernelCollectionToolchain.hostSharedCacheSelection(directories: [dir]) {
+            $0 == "\(dir)/dyld_shared_cache_arm64e_x1"
+        }
+        #expect(x1Only.subtype == .arm64eX1 && x1Only.url.lastPathComponent == "dyld_shared_cache_arm64e_x1")
+        #expect(throws: PatcherError.self) {
+            _ = try KernelCollectionToolchain.hostSharedCacheSelection(directories: [dir]) { _ in false }
+        }
+
+        func machO(subtype: UInt32) -> Data {
+            var data = Data()
+            for word in [UInt32(0xFEED_FACF), 0x0100_000C, 0x8000_0000 | subtype, 2, 0, 0, 0, 0] {
+                withUnsafeBytes(of: word.littleEndian) { data.append(contentsOf: $0) }
+            }
+            return data
+        }
+        func be32(_ word: UInt32) -> Data {
+            withUnsafeBytes(of: word.bigEndian) { Data($0) }
+        }
+        let e = machO(subtype: 2)
+        let x1 = machO(subtype: 12)
+        var fat = be32(0xCAFE_BABE) + be32(2)
+        fat += be32(0x0100_000C) + be32(0x8000_0002) + be32(64) + be32(UInt32(e.count)) + be32(2)
+        fat += be32(0x0100_000C) + be32(0x8000_000C) + be32(96) + be32(UInt32(x1.count)) + be32(2)
+        fat += Data(repeating: 0, count: 64 - fat.count) + e + x1
+
+        #expect(try KernelCollectionToolchain.slice(of: fat, subtype: .arm64e) == e)
+        #expect(try KernelCollectionToolchain.slice(of: fat, subtype: .arm64eX1) == x1)
+        #expect(try KernelCollectionToolchain.slice(of: x1, subtype: .arm64eX1) == x1)
+        #expect(throws: PatcherError.self) { _ = try KernelCollectionToolchain.slice(of: e, subtype: .arm64eX1) }
+
+        #expect(A64.isTerminator(0x5500_001F)) // retaasppc #0
+        #expect(A64.isTerminator(0x5520_00DF)) // retabsppc #-0x18
+        #expect(A64.isTerminator(0xD65F_0BF0)) // retaasppcr x16
+        #expect(A64.isTerminator(0xD65F_0FF0)) // retabsppcr x16
     }
 
     @Test("This Mac's kernel collection builder comes out of its dyld cache as a dylib of its own")

@@ -1,6 +1,32 @@
 import AVFoundation
 import CoreImage
 import Foundation
+import ImageIO
+
+public enum VPhoneCameraRotation: Int, CaseIterable, Sendable {
+    case upright = 0
+    case clockwise = 1
+    case upsideDown = 2
+    case counterclockwise = 3
+
+    public var title: String {
+        switch self {
+        case .upright: "0° (Upright)"
+        case .clockwise: "90° Clockwise"
+        case .upsideDown: "180° Upside Down"
+        case .counterclockwise: "90° Counterclockwise"
+        }
+    }
+
+    public var orientation: CGImagePropertyOrientation {
+        switch self {
+        case .upright: .up
+        case .clockwise: .right
+        case .upsideDown: .down
+        case .counterclockwise: .left
+        }
+    }
+}
 
 /// The capture queue owns the session; a lock protects the latest buffer shared
 /// with the existing frame sender. Keeping one buffer bounds latency and memory.
@@ -8,19 +34,20 @@ final class VPhoneSystemCameraProducer: NSObject, VPhoneFrameProducer,
     AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable
 {
     private let session = AVCaptureSession()
-    // Shared queue orders stop of the old camera before start of its replacement.
-    private static let captureQueue = DispatchQueue(label: "com.vphone.camera.capture")
-    private let queue = VPhoneSystemCameraProducer.captureQueue
+    // Each producer has its own queue: two system cameras may run at once.
+    private let queue = DispatchQueue(label: "com.vphone.camera.capture")
+    private let device: AVCaptureDevice
     private let lock = NSLock()
     private var latest: CVPixelBuffer?
+    private var rotation: VPhoneCameraRotation = .upright
     private let context = CIContext()
     private let width: Int
     private let height: Int
 
-    init(width: Int, height: Int, deviceID: String? = nil) throws {
+    init(width: Int, height: Int, deviceID: String? = nil, rotation: VPhoneCameraRotation = .upright) throws {
         self.width = width
         self.height = height
-        super.init()
+        self.rotation = rotation
         // Permission is requested by the explicit menu action, before creating
         // a device input. Selecting this source alone does not start capture.
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
@@ -31,6 +58,8 @@ final class VPhoneSystemCameraProducer: NSObject, VPhoneFrameProducer,
             throw Self.error(deviceID == nil ? "No system camera is available." :
                 "The selected camera is no longer available. Choose another camera.")
         }
+        self.device = device
+        super.init()
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
@@ -47,9 +76,20 @@ final class VPhoneSystemCameraProducer: NSObject, VPhoneFrameProducer,
             throw Self.error("The system camera cannot provide video frames.")
         }
         session.addOutput(output)
+        if device.deviceType == .builtInWideAngleCamera,
+           let connection = output.connection(with: .video), connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = false
+        }
     }
 
-    func start() {
+    func start() throws {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            throw Self.error("Camera access has not been granted.")
+        }
+        guard device.isConnected else {
+            throw Self.error("The selected camera is no longer available. Choose another camera.")
+        }
         queue.async { [self] in
             if !session.isRunning { session.startRunning() }
         }
@@ -64,6 +104,12 @@ final class VPhoneSystemCameraProducer: NSObject, VPhoneFrameProducer,
         }
     }
 
+    func setRotation(_ rotation: VPhoneCameraRotation) {
+        lock.lock()
+        self.rotation = rotation
+        lock.unlock()
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -75,13 +121,19 @@ final class VPhoneSystemCameraProducer: NSObject, VPhoneFrameProducer,
     func nextFrame() -> VPhoneCameraFrame? {
         lock.lock()
         let buffer = latest
+        let currentRotation = rotation
         lock.unlock()
         guard let buffer else { return nil }
         var destination: CVPixelBuffer?
         guard CVPixelBufferCreate(kCFAllocatorDefault, width, height,
                                   kCVPixelFormatType_32BGRA, nil, &destination) == kCVReturnSuccess,
               let destination else { return nil }
-        let source = CIImage(cvPixelBuffer: buffer)
+        let rawSource = CIImage(cvPixelBuffer: buffer)
+        let rotated = (currentRotation == .upright) ? rawSource : rawSource.oriented(currentRotation.orientation)
+        // Preserve the Mac built-in camera's mirrored self-view for both guest camera routes.
+        let source = device.deviceType == .builtInWideAngleCamera
+            ? rotated.transformed(by: CGAffineTransform(scaleX: -1, y: 1))
+            : rotated
         let scale = min(CGFloat(width) / source.extent.width, CGFloat(height) / source.extent.height)
         let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let centered = scaled.transformed(by: CGAffineTransform(
